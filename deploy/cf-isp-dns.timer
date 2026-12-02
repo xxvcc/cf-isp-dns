@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for per-ISP IPv4 updates every ten minutes
+
+[Timer]
+OnCalendar=*:0/10
+RandomizedDelaySec=30s
+Persistent=true
+Unit=cf-isp-dns.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+*.env
+!.env.example
+credentials*.csv
+*.pem
+*.key
+.state/
+.DS_Store

@@ -1,0 +1,19 @@
+[Unit]
+Description=Sync per-ISP Cloudflare addresses to Huawei Cloud DNS
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+WorkingDirectory=/opt/cf-isp-dns
+EnvironmentFile=/etc/cf-isp-dns.env
+Environment=DNS_STATE_DIR=/var/lib/cf-isp-dns
+StateDirectory=cf-isp-dns
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/cf-isp-dns/.venv/bin/python /opt/cf-isp-dns/cf_isp_dns.py apply
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
