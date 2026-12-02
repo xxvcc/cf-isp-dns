@@ -1,30 +1,234 @@
 # cf-isp-dns
 
-在 Linux VPS 上，把一份公共 Cloudflare 优选 IPv4 列表同步到华为云公网 DNS 的一个主机名。支持电信、联通、移动、全网默认。多个业务子域名可以通过 CNAME 复用这个入口。业务域名在 Cloudflare 的 HTTPS 证书与回源由站点自行配置。
+将公共 Cloudflare 优选 IPv4 列表同步到华为云 DNS，为**一个主机名**维护默认、电信、联通、移动四组 A 记录。适合在 Linux 服务器上通过 systemd 定时运行。
 
-程序从 [enhanced-FaaS-in-China 的 Cf.json](https://github.com/xingpingcn/enhanced-FaaS-in-China/blob/main/Cf.json) 读取分组，用 [Cloudflare 公布的 IPv4 网段](https://www.cloudflare.com/ips/) 校验，再调用华为云官方 Python SDK。列表反映上游选址，具体业务域名的三网速度需用实际访问测量。
+程序使用华为云官方 Python SDK，只在地址或 TTL 有变化时提交更新；写入前保存恢复快照，写入后回读确认。配置保存在项目目录的 `.env`，迁移服务器时可独立转移。
 
-## 安装与配置
+- 数据源：[enhanced-FaaS-in-China](https://github.com/xingpingcn/enhanced-FaaS-in-China) / [Cf.json 原始文件](https://raw.githubusercontent.com/xingpingcn/enhanced-FaaS-in-China/main/Cf.json)
+- 地址校验：[Cloudflare 官方 IPv4 网段](https://www.cloudflare.com/ips/)
+- 运行环境：Linux、systemd、Python 3.11
+- 版本记录：[CHANGELOG.md](CHANGELOG.md)
 
-使用 Linux、systemd 和 Python 3.11。以下命令以 root 身份运行。将源码解包或克隆到 `/opt/cf-isp-dns`，由 root 管理源码和虚拟环境，并确保服务用户可以读取源码、执行 Python。实际配置存放在此目录的 `.env`；程序从环境变量读取配置，不会自动加载 `.env`。
+## 目录
+
+- [工作方式与适用范围](#工作方式与适用范围)
+- [准备域名与华为云配置](#准备域名与华为云配置)
+- [安装程序](#安装程序)
+- [填写配置文件](#填写配置文件)
+- [首次验证与创建记录](#首次验证与创建记录)
+- [启用定时运行](#启用定时运行)
+- [日常维护与故障排查](#日常维护与故障排查)
+- [快照与恢复](#快照与恢复)
+- [升级与迁移服务器](#升级与迁移服务器)
+- [开发与发布](#开发与发布)
+
+## 工作方式与适用范围
+
+```mermaid
+flowchart LR
+    A["公共 Cf.json 列表"] --> C["校验分组、时间和 IPv4"]
+    B["Cloudflare 官方网段"] --> C
+    C --> D["比较华为云现有记录"]
+    D --> E["有差异：保存快照、同步、回读"]
+```
+
+以 `cfip.example.com` 为例，程序管理以下四组记录：
+
+| 上游分组 | 华为云线路标识 | DNS 类型 |
+| --- | --- | --- |
+| `default` | `default_view`（全网默认） | A |
+| `dianxin` | `Dianxin`（电信） | A |
+| `liantong` | `Liantong`（联通） | A |
+| `yidong` | `Yidong`（移动） | A |
+
+每条线路可包含多个 IPv4 地址。程序不做本机测速，不管理 IPv6、域名注册、HTTPS 证书或 Cloudflare 回源配置；“优选”结果来自上游列表，实际业务效果需要自行测量。
+
+其他业务主机名可以通过 CNAME 指向该入口，例如 `www.example.net → cfip.example.com`，但业务域名仍需正确配置 Cloudflare 接入、证书和回源。被管理的 `cfip.example.com` 自身不能同时存在 CNAME。
+
+## 准备域名与华为云配置
+
+本节使用 `example.com` 和 `cfip.example.com` 演示。请替换为自己的域名，不要直接使用示例值。
+
+### 1. 将域名托管到华为云 DNS
+
+1. 登录自己账号对应的[中国站控制台](https://console.huaweicloud.com/)或[国际站控制台](https://console-intl.huaweicloud.com/)。
+2. 打开「云解析服务 DNS」，进入「公网域名」，添加 `example.com`；已存在则直接使用。
+3. 如果原来使用其他 DNS 服务，先迁入仍需使用的 A、AAAA、CNAME、MX、TXT 等记录并核对，避免切换后影响网站和邮件。
+4. 查看该公网域名实际分配的 NS 服务器，再到域名注册商处将域名的 DNS 服务器改为这些地址。以控制台给出的值为准。
+
+程序只创建或更新解析记录，不会自动添加公网域名或修改注册商的 NS。**华为云 API 写入成功，不代表公网已经使用华为云解析**；NS 委派及缓存更新也必须完成。如果使用单独委派的子域，后文的 Zone ID 应填写该子域对应的公网区域 ID。
+
+### 2. 确定调用区域：HUAWEICLOUD_REGION
+
+公网 DNS 是全局资源，但调用 API 时仍需选择官方指定区域：
+
+| 账号站点 | 本项目应填写的区域 | 区域名称 | 官方依据 |
+| --- | --- | --- | --- |
+| 华为云中国站 | `cn-north-4` | 华北－北京四 | [中国站公网 DNS API](https://support.huaweicloud.com/api-dns/dns_api_62003.html) |
+| 华为云国际站 | `ap-southeast-3` | 亚太－新加坡 | [国际站公网 DNS API](https://support.huaweicloud.com/intl/zh-cn/api-dns/dns_api_62003.html) |
+
+**这里填的是 DNS API 调用区域，与运行程序的 VPS 所在国家或机房无关。** `.env.example` 默认使用国际站值，中国站用户需要修改。
+
+### 3. 创建专用 IAM 用户并授权
+
+建议由管理员在「统一身份认证服务 IAM」中创建一个供本程序使用的 IAM 用户，启用编程访问，并给该用户或其所属用户组授予 DNS 权限。运行程序不需要使用主账号的访问密钥。
+
+| 用途 | 所需主要授权项 |
+| --- | --- |
+| 查询目标域名的解析记录，执行 `plan` | `dns:recordset:list` |
+| 定时更新已有记录，执行 `apply` | 上述查询权限 + `dns:recordset:update` |
+| 首次创建缺失线路，执行 `bootstrap` | 上述权限 + `dns:recordset:create`，以及创建接口要求的依赖权限 |
+| 在 API Explorer 查询公网 Zone ID | `dns:zone:list`；程序日常同步不需要此项 |
+
+华为云的「角色与策略」和「身份策略」授权模式对依赖权限的说明有差异。创建自定义策略时，应按账号当前使用的授权模式核对官方文档，不能把上表理解为所有场景下完整的策略 JSON：
+
+- [角色与策略：记录集授权项](https://support.huaweicloud.com/api-dns/dns_api_70002.html)
+- [身份策略：权限和授权项](https://support.huaweicloud.com/api-dns/Permission.html)
+- [创建线路记录集接口及依赖权限](https://support.huaweicloud.com/api-dns/dns_api_64001.html)
+- [批量更新线路记录集接口](https://support.huaweicloud.com/api-dns/BatchUpdateRecordSetWithLine.html)
+
+支持资源及条件限制时，将权限收窄到目标 zone，写权限再按目标记录名称和 A 类型限制。身份策略的 `dns:RecordSetNames` 名称条件使用小写、不带末尾点，例如 `cfip.example.com`；`dns:RecordSetTypes` 填 `A`。名称和类型条件不能直接套用于仅支持 zone 范围的列表权限。
+
+也可以由管理员先在控制台建好四组正常、非备用的 A 记录，让程序长期只持有查询和更新权限。**能创建 AK/SK 不等于已经获得 DNS 权限**；访问密钥继承其所属用户的权限。
+
+### 4. 获取访问密钥：AK / SK
+
+| 下载文件中的字段 | 本项目配置 |
+| --- | --- |
+| Access Key ID，简称 AK | `HUAWEICLOUD_ACCESS_KEY` |
+| Secret Access Key，简称 SK | `HUAWEICLOUD_SECRET_KEY` |
+
+获取步骤：
+
+1. 以准备好的 IAM 用户登录控制台，右上角用户名菜单选择「我的凭证」。
+2. 左侧选择「访问密钥」，点击「新增访问密钥」。
+3. 按页面提示填写描述并完成验证。
+4. 创建成功后点击「立即下载」，保存 `credentials.csv`。
+5. 打开文件，将 Access Key ID 和 Secret Access Key 分别填入对应配置项。
+
+如果该用户没有控制台登录权限，或账号启用了访问密钥保护，由管理员进入「IAM → 用户 → 目标用户 → 安全设置」，为其新增访问密钥并安全交付。
+
+**SK 只在创建时提供下载，关闭创建成功窗口后无法再次查询。** 访问密钥列表可以查看 AK；SK 丢失时应创建新密钥，替换程序配置并验证后停用旧密钥。不要把 `credentials.csv` 上传到 GitHub 或放进普通源码压缩包。
+
+本程序使用长期 AK/SK，不支持只提供网页登录 Token，也没有接入包含 SecurityToken 的临时凭证流程。
+
+官方说明：[获取 AK/SK](https://support.huaweicloud.com/devg-apisign/api-sign-provide-aksk.html) · [管理员管理 IAM 用户访问密钥](https://support.huaweicloud.com/usermanual-iam/iam_02_0003.html)。
+
+### 5. 获取项目 ID：HUAWEICLOUD_PROJECT_ID
+
+1. 在控制台右上角用户名菜单打开「我的凭证」。
+2. 进入「API 凭证」。
+3. 在项目列表中找到与 `HUAWEICLOUD_REGION` 一致的区域及其目标项目。
+4. 复制该行的「项目 ID」，填入 `HUAWEICLOUD_PROJECT_ID`。
+
+例如，国际站使用 `ap-southeast-3`，就查询这个区域对应的项目。**不要填账号 ID、IAM 用户 ID、企业项目 ID 或项目名称。** 如果同一区域存在多个项目，应确认选中的是当前用户有权访问、用于该 DNS 调用的项目。
+
+SDK 在省略此值时可能尝试自动查询项目；本指南建议明确填写，以便检查区域和权限匹配。
+
+官方说明：[获取项目 ID](https://support.huaweicloud.com/api-dns/dns_api_80007.html)。
+
+### 6. 获取公网区域 ID：DNS_ZONE_ID
+
+Zone ID 标识华为云 DNS 中的整个公网域名区域，例如 `example.com.`。它不是 `cfip.example.com` 某条 A 记录的 Recordset ID。
+
+可以在公网域名详情中查找域名 ID / Zone ID；如果当前控制台页面没有显示，使用官方查询接口获取：
+
+1. 打开自己站点的「查询公网域名列表 ListPublicZones」文档：[中国站](https://support.huaweicloud.com/api-dns/dns_api_62003.html) / [国际站](https://support.huaweicloud.com/intl/zh-cn/api-dns/dns_api_62003.html)。
+2. 点击页面的「在线调试」，进入 API Explorer，并登录有查询权限的账号。
+3. 选择前面确定的区域，填写查询参数 `type=public`、`name=example.com.`、`search_mode=equal`。将 `example.com.` 替换成要管理的区域名称。
+4. 调用这个只读查询接口：`GET /v2/zones`。
+5. 在响应的 `zones` 数组中核对 `name`、`zone_type`，复制匹配对象的 `id`。
+
+下面是**结构示意，不是真实可用配置**：
+
+```json
+{
+  "zones": [
+    {
+      "id": "这里是要复制的32位ZoneID",
+      "name": "example.com.",
+      "zone_type": "public"
+    }
+  ]
+}
+```
+
+结果为空时，先检查域名是否已添加、登录账号是否正确、区域及查询权限是否匹配。本程序要求 Zone ID 为 32 位十六进制字符串，不要复制域名名称或其他资源 ID。
+
+## 安装程序
+
+以下以 **Debian 12、Python 3.11、root 用户**为例。其他 Linux 发行版请使用对应包管理器安装 Python 3.11、venv、CA 证书和 Git；`dnsutils` 提供后续排查用的 `dig`。已经是 root 时可以省略 `sudo -i`。
+
+```sh
+sudo -i
+apt-get update
+apt-get install -y python3.11 python3.11-venv ca-certificates git dnsutils
+umask 022
+```
+
+将仓库克隆到 `/opt/cf-isp-dns`，创建虚拟环境并安装锁定版本的依赖：
+
+```sh
+git clone https://github.com/xxvcc/cf-isp-dns.git /opt/cf-isp-dns
+cd /opt/cf-isp-dns
+/usr/bin/python3.11 -m venv .venv
+.venv/bin/python -m pip install --require-hashes -r requirements.txt
+```
+
+也可以安装 Releases 提供的版本化源码包，校验和解包方法见[开发与发布](#开发与发布)。首次安装与升级的操作不同：**已有部署请先阅读升级章节，不要直接覆盖正在运行的目录。**
+
+源码和虚拟环境由 root 管理，目录应允许服务用户遍历，源码应允许读取；普通目录 `0755`、源码文件 `0644` 即可。不要把整个项目递归改为 `0600`。虚拟环境应使用系统 Python 创建，避免解释器指向 `/root` 中的 Python；服务的 `ProtectHome=yes` 会阻止访问这些路径。
+
+服务器需要通过 HTTPS 访问 GitHub 原始文件、Cloudflare 网段列表和华为云 API。程序没有需要对公网开放的监听端口。
+
+## 填写配置文件
+
+在项目目录创建自己的 `.env`，保留已经存在的配置：
 
 ```sh
 cd /opt/cf-isp-dns
-python3 -m venv .venv
-.venv/bin/python -m pip install --require-hashes -r requirements.txt
 if [ ! -e .env ] && [ ! -L .env ]; then
-    (umask 077; set -C; cat .env.example > .env)  # 排他创建，保留已有配置
+    (umask 077; set -C; cat .env.example > .env)
 fi
-test ! -L .env && chown root:root .env && chmod 600 .env
+test -f .env && test ! -L .env && chown root:root .env && chmod 600 .env
 ```
 
-编辑 `/opt/cf-isp-dns/.env`。`DNS_HOST` 填需要维护的完整主机名，`DNS_ZONE_ID` 填其华为云公网区域 ID，`DNS_TTL` 默认 300 秒。填写 IAM 用户的 `HUAWEICLOUD_ACCESS_KEY`、`HUAWEICLOUD_SECRET_KEY`、对应的 `HUAWEICLOUD_REGION` 与 `HUAWEICLOUD_PROJECT_ID`。使用字面量 `KEY=value`，不要依赖 shell 变量替换。`.env` 保持 root:root、权限 600；systemd 管理器读取它并向服务传递环境变量，服务仍以 DynamicUser 运行。
+用编辑器打开 `/opt/cf-isp-dns/.env`，补全空值。以下示例采用国际站区域，中国站需改为 `cn-north-4`：
 
-如果从旧版升级，先停用旧定时器并确认服务已经结束，再把原 `/etc/cf-isp-dns.env` 通过安全方式迁入项目的 `.env`，核对目标 zone 和主机名。保留已有配置，勿用空白模板覆盖。重新安装下文的服务单元并执行 `daemon-reload` 后，新的服务才会使用项目内配置；确认运行正常后再处理旧配置副本。
+```dotenv
+DNS_HOST=cfip.example.com
+DNS_ZONE_ID=
+DNS_TTL=300
+HUAWEICLOUD_REGION=ap-southeast-3
+HUAWEICLOUD_PROJECT_ID=
+HUAWEICLOUD_ACCESS_KEY=
+HUAWEICLOUD_SECRET_KEY=
+```
 
-日常运行需要查询区域记录集列表和更新记录集的权限 `dns:recordset:list`、`dns:recordset:update`，首次自动建记录还需要 `dns:recordset:create` 及华为云 IAM 要求的依赖权限。按目标 zone、记录名称和 A 类型收窄写权限。也可以在控制台先建好四组记录，随后直接使用 `apply`。[IAM 授权项](https://support.huaweicloud.com/api-dns/Permission.html) · [批量更新 API](https://support.huaweicloud.com/api-dns/BatchUpdateRecordSetWithLine.html)
+| 配置项 | 如何填写 |
+| --- | --- |
+| `DNS_HOST` | 完整主机名，例如 `cfip.example.com`；不能只填 `cfip`，不加 `https://` 或路径 |
+| `DNS_ZONE_ID` | 该主机名所属公网区域的 ID，例如 `example.com.` 的 Zone ID |
+| `DNS_TTL` | DNS 缓存时间，单位秒；默认 `300`，合法范围 `1–2147483647` |
+| `HUAWEICLOUD_REGION` | 按账号站点填写上述固定区域 |
+| `HUAWEICLOUD_PROJECT_ID` | 与区域及账号权限匹配的 IAM 项目 ID，建议明确填写 |
+| `HUAWEICLOUD_ACCESS_KEY` | 下载文件中的 Access Key ID |
+| `HUAWEICLOUD_SECRET_KEY` | 同一对密钥中的 Secret Access Key |
 
-## 首次运行
+使用简单的字面量 `KEY=value` 格式，不写 `export`，不引用其他变量或 shell 命令。AK 和 SK 必须来自同一对有效密钥。
+
+程序读取**环境变量**，不会自动寻找或加载 `.env`：
+
+- 手动运行：按下一节在当前 shell 中加载文件。
+- systemd 运行：由系统管理器读取 `/opt/cf-isp-dns/.env` 并传入环境，服务使用动态用户运行。
+
+真实 `.env` 应始终保持 root 所有、`0600` 权限。Git 中只保留空白模板 `.env.example`。
+
+## 首次验证与创建记录
+
+### 1. 加载配置，先进行只读检查
+
+以下命令只加载自己维护的配置文件；`. ./.env` 会按 shell 语法解释文件。
 
 ```sh
 cd /opt/cf-isp-dns
@@ -32,75 +236,210 @@ set -a
 . ./.env
 set +a
 export DNS_STATE_DIR=/var/lib/cf-isp-dns
-.venv/bin/python cf_isp_dns.py feed       # 只读公开数据，无需凭证
-.venv/bin/python cf_isp_dns.py plan       # 查云端并显示预计改动
-.venv/bin/python cf_isp_dns.py bootstrap  # 创建缺失线路，同步现有线路
-.venv/bin/python cf_isp_dns.py plan       # 对同一批数据应返回 changes: []
+
+.venv/bin/python cf_isp_dns.py feed
+.venv/bin/python cf_isp_dns.py plan
 ```
 
-`bootstrap` 先批量更新需要变更的已有记录，再逐条创建缺失的记录集；每次创建前重新读取云端，发现目标线路已存在、CNAME 或特殊记录时中止。上一条操作仍处于非 ACTIVE 状态时也会中止，待云端就绪后再核对、重试。后续创建失败时，前面的更新或创建可能已经成功。遇到中断先运行 `plan` 核对，再在记录就绪后重跑。日常 `apply` 仅更新已有的四组，某组缺失时退出并记录错误。重复、禁用、别名、健康检查或备用 A 记录需要人工处理。批量更新前会再次检查记录的约束和原值。
+`feed` 获取并校验公开列表，不使用华为凭证。`plan` 读取云端记录并打印预计变化，不修改 DNS；省略子命令时也默认执行 `plan`。
 
-手动运行和 systemd 默认都使用 `/var/lib/cf-isp-dns` 的同一把锁，不再随工作目录创建 `.state`。测试或独立部署可设置 `DNS_STATE_DIR`，但必须是非空绝对路径；同一主机名的所有写入者必须使用同一个状态目录。锁不能协调另一台服务器或云控制台；创建前检查也不能消除最后一次读取与提交之间的竞态，因此迁移时仍须先停旧机再启新机。
+确认输出中的主机名正确。首次尚无记录时，通常会看到四条待创建项，其 `id` 为 `null`；已有正确记录时应显示 `"changes": []`。
 
-每次准备写入前，程序先把云端旧记录持久化到状态目录的 `before-<时间>-<随机值>.json`。已有记录用同一批请求修改，再回读检查状态、TTL 和地址；只有回读确认成功后，才原子更新 `last-before.json`，使其表示最近一次已确认成功操作之前的状态，并把本次历史改名为 `confirmed-before-*.json`。自动保留最近 100 份已确认历史及 `last-before.json`；失败、部分创建、结果不确定以及旧版遗留的 `before-*.json` 永不自动删除。没有差异时不创建快照。
+### 2. 创建缺失线路或同步已有记录
 
-快照总数上限为 1024、总容量上限为 16 MiB，写入前预留本次快照及确认文件的空间；超过上限会在云端修改前退出并提示归档，避免无限占用磁盘。需要归档时先停定时器并等待所有同步进程结束，把较旧历史安全移到状态目录之外，再恢复定时器。保留最近恢复点，对未确认快照先核对云端结果，不能仅按时间直接删除。
+确认计划符合预期后，在**同一个已加载配置的 shell**中执行：
 
-数据源抓取失败、缺少运营商分组、任一分组为空或超过 50 个地址、上游发布超过 3 小时、出现非 Cloudflare IPv4 时，程序以错误状态退出并保留云端旧值。任一分组为空时保留整批是本项目的策略。同步按 IP 集合判断变化，单纯调换顺序不会写入。
+```sh
+.venv/bin/python cf_isp_dns.py bootstrap
+.venv/bin/python cf_isp_dns.py plan
+```
 
-## 定时运行
+`bootstrap` 会先更新需要变更的已有记录，再创建缺失线路；它会写 DNS，且不是跨多个请求的事务。中途出错时，前面的操作可能已经成功。先检查日志和 `plan`，等待记录恢复 ACTIVE 后再决定是否重跑。
+
+如果已经通过控制台建好四组记录，可以直接执行 `apply`；后续定时任务也只使用这个模式。
+
+| 命令 | 行为 | 是否写入 DNS |
+| --- | --- | --- |
+| `feed` | 校验并显示公开数据源 | 否 |
+| `plan` | 查询云端、显示差异 | 否 |
+| `bootstrap` | 更新已有记录，创建缺失线路 | 是，有差异时 |
+| `apply` | 仅更新已有记录，缺失线路时报错 | 是，有差异时 |
+
+上游列表如果在两次命令之间更新，第二次 `plan` 仍可能显示新差异，这不一定表示前一次同步失败。
+
+## 启用定时运行
+
+首次记录就绪后，安装服务单元，并先手动启动一次服务验证其实际运行环境：
 
 ```sh
 cd /opt/cf-isp-dns
 install -m 644 deploy/cf-isp-dns.service deploy/cf-isp-dns.timer /etc/systemd/system/
 systemctl daemon-reload
+systemctl start cf-isp-dns.service
+systemctl show cf-isp-dns.service -p Result -p ExecMainStatus
+journalctl -u cf-isp-dns.service -n 50 --no-pager
+```
+
+确认 `Result=success`、`ExecMainStatus=0` 后，启用定时器并设置开机自动启用：
+
+```sh
 systemctl enable --now cf-isp-dns.timer
-systemctl list-timers cf-isp-dns.timer
-journalctl -u cf-isp-dns.service -n 30 --no-pager
+systemctl is-enabled cf-isp-dns.timer
+systemctl list-timers --all cf-isp-dns.timer
 ```
 
-定时器约每 10 分钟运行，附带 0–30 秒的随机延迟，`AccuracySec=1s`；系统负载和关机期间仍可能延后，并非严格的执行时间保证。程序单次运行总时限为 150 秒，systemd 另设 180 秒的启动时限，避免任务一直占住后续调度。超时若发生在提交之后，云端结果可能尚未确认；先查看日志、快照并运行 `plan`，不要假定没有写入。
+定时器约每 10 分钟运行，附加 0–30 秒随机延迟，调度精度为 1 秒。程序单次总时限为 150 秒，systemd 的启动时限为 180 秒；负载、网络和停机会影响实际执行时刻。
 
-## 迁移与恢复
+**这是一次性任务，不是常驻进程。** 服务成功结束后显示 `inactive (dead)` 是正常现象；应检查上次执行结果，以及定时器是否为 `active (waiting)`。不需要对 `cf-isp-dns.service` 执行 `enable`。
 
-1. 使用与已部署版本一致的版本化迁移包，先用随包的 `cf-isp-dns-v<版本>.SHA256SUMS` 校验，再解包到新服务器的 `/opt/cf-isp-dns`。包内 `VERSION` 和 `RELEASE.json` 记录版本、Git 提交及源码哈希；不要使用已弃用的 `v0.1` 包。重新创建 Python 3.11 虚拟环境并按锁文件安装依赖。不要复制旧 `.venv`，它可能包含旧机器的绝对路径和平台相关文件。此时不要启动新机定时器，也不要运行 `apply/bootstrap`。
-2. 通过 SSH/SCP 等安全通道传输 `.env`，或为新机签发独立凭证。确认它是普通文件，恢复 root:root、600 权限。按“首次运行”的方式加载环境，仅执行 `feed` 和 `plan`，核对 zone、主机名及预计变更；已有记录可以直接复用。
-3. 在旧机停用定时器，然后确认服务进程已经结束。停止 timer 不会停止已经运行的 service；若 `ActiveState` 仍为 `activating/active/deactivating`，等待其结束并再次检查。
+## 日常维护与故障排查
 
-   ```sh
-   systemctl disable --now cf-isp-dns.timer
-   systemctl show cf-isp-dns.service -p ActiveState -p SubState -p MainPID
-   ```
+### 常用检查
 
-   只有服务为 `inactive` 或 `failed` 且 `MainPID=0`，并确认没有手动运行的同步进程时，才切换写入者。如果旧机任务超时或失败，先检查日志和云端 `plan`，确认是否有部分或结果不确定的写入。
-4. 旧机停止写入后，安全备份或转移其恢复快照。systemd 可能把 `/var/lib/cf-isp-dns` 映射到 `/var/lib/private/cf-isp-dns`；保留快照 JSON 即可，不复制 `sync.lock`、旧动态 UID 权属或整个状态目录符号链接。快照不是新机继续同步的必需条件，但应保留以备恢复。
-5. 在新机安装服务单元、执行 `daemon-reload`，再启用定时器并检查首次运行日志。不要同时保留两台服务器作为写入者。若更换安装目录，应同时修改单元中的 `WorkingDirectory`、`EnvironmentFile` 和 `ExecStart` 路径。
+```sh
+# 最近日志
+journalctl -u cf-isp-dns.service -n 100 --no-pager
 
-需要恢复地址时，先停用定时器并确认所有写入进程已结束。最近一次成功操作可参考 `last-before.json`；更早的已确认操作可参考 `confirmed-before-*.json`；失败、部分创建或结果不确定的尝试，应选择对应的 `before-*.json` 并与当前云端记录比较。按 zone、主机名和记录 ID 人工恢复所需地址、TTL 等字段；bootstrap 新建记录未存在于旧快照中，需要另外核对。程序不会在结果不确定时自动回滚。恢复后运行 `plan` 了解下一次同步会做什么，确认后再恢复定时运行。
+# 定时器状态、下次运行时间
+systemctl status cf-isp-dns.timer --no-pager
+systemctl list-timers --all cf-isp-dns.timer
 
-## 源码归档
+# 立即运行一次正式同步；会在有差异时更新 DNS
+systemctl start cf-isp-dns.service
 
-`.env`、其备份及本地状态不应放入 Git 或公开源码包。`.gitignore` 防止通常的误提交，`.gitattributes` 让归档排除这些路径；空白 `.env.example` 会保留。发布前更新 `VERSION`、运行测试并提交全部源码修改，然后给该提交添加对应版本标签。发布工具拒绝未提交修改、缺失或不匹配的标签，避免迁移包再次落后于工作区：
+# 查询常规解析结果
+dig cfip.example.com A
+dig example.com NS
+```
+
+要直接检查权威结果，使用控制台给出的实际 NS 主机名执行 `dig @实际NS主机名 cfip.example.com A +norecurse`。递归查询可能受旧委派及 TTL 缓存影响，单个查询地点也不能验证全部运营商线路。
+
+修改 `.env` 后，systemd 会在下次任务启动时重新读取；手动 shell 则需要重新加载。修改服务或定时器单元后，需要重新安装单元文件并执行 `systemctl daemon-reload`；调整定时器后再执行 `systemctl restart cf-isp-dns.timer`。不同位置的配置副本不会自动同步。
+
+### 常见问题
+
+| 现象或错误 | 检查与处理 |
+| --- | --- |
+| `Error: 'DNS_HOST'` 或缺少其他配置 | 手动命令没有加载 `.env`，或必需项未填写；按首次验证步骤加载 |
+| 认证失败、签名错误、401 | 检查 AK/SK 是否来自同一对、是否有效，账号站点与区域、项目 ID 是否匹配，以及服务器时钟 |
+| 403 / 权限不足 | 检查 IAM 用户的查询、更新、创建权限、授权范围及当前授权模式的依赖项；API Explorer 查询 Zone ID 还需 `dns:zone:list` |
+| Zone 不存在、查不到域名 | 检查 Zone ID 是否属于当前账号的公网区域，不要误填记录集 ID、账号 ID 或企业项目 ID |
+| `Missing record sets` | 四组线路不完整；检查 `plan` 后执行一次 `bootstrap`，或由管理员补建记录 |
+| `multiple, inactive or special records require review` | 检查重复线路、非 ACTIVE 状态、备用权重、别名和健康检查；CNAME 冲突也会单独报错 |
+| `Record changed/appeared since planning` | 云端被另一任务或控制台修改；确认只保留一个写入者，再重新执行 `plan` |
+| 数据源过期、抓取失败、地址校验失败 | 检查网络、系统时钟和上游列表；源数据超过 3 小时或校验失败时程序不会修改 DNS |
+| `Incomplete Huawei Cloud record list` | 查询结果不完整，程序主动退出；检查目标主机名记录数量及 API 返回情况 |
+| 超时 / `readback did not converge` | 写入可能已发生；先读 `plan` 并检查云端状态与恢复快照，不要假定没有提交 |
+| 锁冲突 / `Resource temporarily unavailable` | 同一状态目录已有同步进程；等其结束，不要删除 `sync.lock` 绕过锁 |
+| 状态目录或快照权限错误 | 保持状态目录 `0700`、快照和锁 `0600`；让 systemd 管理动态用户归属，不要递归改为其他用户 |
+| `Recovery snapshot limit reached` | 先停止定时器并等任务结束，核对未确认快照后归档旧历史，再继续 |
+| API 成功但公网结果未变化 | 检查注册商 NS 委派、权威解析和 TTL 缓存；Cloudflare 代理开关也会影响业务域名的实际解析结果 |
+| 服务找不到 Python 或权限不足 | 检查固定安装路径、虚拟环境的解释器位置及目录可遍历权限，避免依赖 `/root` 中的 Python |
+
+## 快照与恢复
+
+默认状态目录为 `/var/lib/cf-isp-dns`，手动命令和定时任务使用同一把本地锁。systemd 的 DynamicUser 可能将其映射到 `/var/lib/private/cf-isp-dns`，这是正常行为。
+
+| 文件 | 用途与保留方式 |
+| --- | --- |
+| `before-<时间>-<随机值>.json` | 每次写入前保存的旧状态；失败、未确认操作及旧版遗留快照不自动删除 |
+| `confirmed-before-*.json` | 已成功回读的操作历史，自动保留最近 100 份 |
+| `last-before.json` | 最近一次已确认成功操作之前的状态，作为近期恢复参考 |
+| `sync.lock` | 本地进程锁，不是恢复文件 |
+
+快照总量限制为 1024 个文件、16 MiB，并预留本次写入和确认所需空间。达到限制时，会在修改云端之前退出。没有差异时不新增快照。
+
+恢复或归档前，先停用定时器并确认当前服务已经结束：
+
+```sh
+systemctl disable --now cf-isp-dns.timer
+systemctl show cf-isp-dns.service -p ActiveState -p SubState -p MainPID
+```
+
+等待服务为 `inactive` 或 `failed`，且 `MainPID=0`，同时确认没有手动同步进程。**停止 timer 不会停止已经运行的 service。**
+
+将所需快照与当前云端记录比较，按 zone、主机名、记录 ID 人工恢复地址、TTL 等字段。`bootstrap` 新建的记录不在旧快照中，需要另外核对；程序不会在结果不确定时自动回滚。较旧快照可移到状态目录以外的安全备份位置，未确认快照应先核对结果。
+
+恢复后先运行 `plan`，了解上游列表会带来的下一次变更，再恢复定时器：
+
+```sh
+systemctl enable --now cf-isp-dns.timer
+```
+
+测试或独立部署可设置 `DNS_STATE_DIR`，必须使用非空绝对路径。标准 systemd 单元固定使用上述目录，不要只在生产 `.env` 中另设一个不匹配的路径。文件锁无法协调其他服务器或云控制台；创建前复查也无法消除最后读取与提交之间的竞态，必须保持单写入者。
+
+## 升级与迁移服务器
+
+### 在原服务器升级
+
+1. 先阅读目标版本的变更记录，备份现有 `.env` 和恢复快照。
+2. 按上一节停用定时器，等待正在运行的服务及手动任务结束。
+3. 用已核对版本的源码更新安装目录，保留真实 `.env` 和状态目录；依赖发生变化时，重新创建虚拟环境并按新锁文件安装。不要在旧虚拟环境中随意升级单个依赖。
+4. 如果从使用 `/etc/cf-isp-dns.env` 的旧版升级，把原配置安全迁入 `/opt/cf-isp-dns/.env`，核对权限及目标域名，不能用空白模板覆盖。
+5. 重新安装服务单元、执行 `daemon-reload`，加载配置执行 `plan`，确认后手动启动服务，成功再启用定时器。
+
+### 迁移到另一台服务器
+
+1. 在新机按安装章节准备相同版本源码和**新的** Python 3.11 虚拟环境，不复制旧 `.venv`；它可能含旧机器的绝对路径和平台相关文件。
+2. 通过 SSH/SCP 等安全通道单独传输 `.env`，或为新机签发专用凭证，恢复 root 所有、`0600` 权限。不要把凭证上传到 GitHub。
+3. 在新机加载配置，只执行 `feed` 和 `plan` 核对目标及权限，暂不启动 timer，也不运行 `apply/bootstrap`。
+4. 在旧机停用 timer，等所有写入任务结束；如果之前失败或超时，先核对云端是否已有部分变更。
+5. 备份旧机恢复快照。可以保留 JSON 供恢复参考，但不复制 `sync.lock`、旧动态 UID 权属或整个状态目录符号链接。快照不是新机继续同步的前提。
+6. 在新机安装服务，先手动启动一次，确认成功后启用 timer。云端四组记录已存在时直接复用，不需要重新创建。
+
+始终遵守**先停旧写入者，再启新写入者**。如果修改安装目录，需要同步调整服务单元的 `WorkingDirectory`、`EnvironmentFile` 和 `ExecStart`；保持状态目录与单元的可写目录配置一致。
+
+## 开发与发布
+
+### 运行离线测试
+
+在已安装依赖的源码目录执行：
 
 ```sh
 .venv/bin/python -m unittest -v
-# 提交已审查的源码后：
-git tag -a "v$(cat VERSION)" -m "Release $(cat VERSION)"
-python3 tools/build_release.py --output-dir /root/projects/exports
-cd /root/projects/exports
-sha256sum -c cf-isp-dns-v0.2.0.SHA256SUMS
 ```
 
-产物为 `cf-isp-dns-v<版本>.zip`、同名 `.tar.gz` 和 `.SHA256SUMS`；两个源码包均含 `RELEASE.json`，不含 `.env`、虚拟环境或运行快照。部署必须使用这一份已校验归档，并核对部署文件与清单哈希。旧包移动到明确标记的 `obsolete/` 目录，不能作为新迁移来源。源码提交和版本标签仅在本地保存时，还应把迁移包备份到服务器之外。
+测试不需要真实华为凭证，覆盖输入、同步计划、创建冲突、回读、快照与锁、运行期限及发布归档。发布测试会建立临时 Git 仓库，需要系统已安装 Git。GitHub Actions 在 push 和 pull request 时运行测试。
 
-不要把包含真实 `.env` 的整个部署目录直接作为普通源码备份或公开发布包。迁移时单独通过安全通道传输凭证；如果凭证已经进入 Git 历史，忽略规则不能移除它，应撤销并更换凭证。
+SDK 当前锁定官方 `huaweicloudsdkcore/huaweicloudsdkdns 3.1.189`，配合 `pymongo 4.18.3`。选择此组合是因为已检查的 SDK `3.1.224` 精确依赖受 CVE-2026-106435 影响的 PyMongo `4.18.2`。后续升级需同时核对 SDK 依赖约束、请求/响应字段及哈希锁文件。
 
-## 开发
+### 制作 GitHub Release 附件
+
+在包含 `.git` 的开发仓库中操作。先更新 `VERSION` 和变更记录，运行测试，审查并提交全部源码变更，再为该提交创建对应的新标签。已发布版本不要移动标签或覆盖原有包。
 
 ```sh
-.venv/bin/python -m unittest -v
+release_version=$(cat VERSION)
+git tag -a "v$release_version" -m "Release $release_version"
+python3 tools/build_release.py --output-dir /tmp/cf-isp-dns-releases
 ```
 
-测试覆盖输入校验、特殊记录及并发变更、预览、首次创建、重复同步、查询约束、快照恢复和运行时限。GitHub Actions 配置为 push 和 pull request 运行离线测试；它们不能替代真实 IAM 权限、云端回读和服务器迁移验证。
+发布工具要求工作区干净、版本标签指向当前 HEAD，并拒绝覆盖已有同版本文件。它生成：
 
-SDK 暂固定为官方 3.1.189，并配合已修复 CVE-2026-106435 的 PyMongo 4.18.3。较新的 SDK 3.1.224 精确依赖受影响的 PyMongo 4.18.2，因此本项目选用允许安全依赖组合的版本；后续升级需同时核对 SDK 约束、DNS 请求/响应字段和哈希锁文件。
+- `cf-isp-dns-v<版本>.zip`
+- `cf-isp-dns-v<版本>.tar.gz`
+- `cf-isp-dns-v<版本>.SHA256SUMS`
+
+两个包都使用 `cf-isp-dns/` 顶层目录，并包含 `RELEASE.json`，记录版本、Git 提交和各源码文件的 SHA-256。将这些文件作为 GitHub Release 附件发布；它们不包含真实配置、虚拟环境或运行快照。
+
+### 从 Release 附件安装
+
+下载相同版本的 `.tar.gz` 和 `.SHA256SUMS` 到同一目录，以 `0.2.0` 为例：
+
+```sh
+test -f cf-isp-dns-v0.2.0.tar.gz
+sha256sum --ignore-missing -c cf-isp-dns-v0.2.0.SHA256SUMS
+```
+
+校验文件同时列出 ZIP 和 tar.gz；`--ignore-missing` 用于跳过没有下载的那个包。必须看到自己要使用的 `.tar.gz: OK` 才继续。首次安装且目标目录不存在时：
+
+```sh
+test ! -e /opt/cf-isp-dns && tar -xzf cf-isp-dns-v0.2.0.tar.gz -C /opt
+```
+
+然后按安装章节创建虚拟环境和配置文件。普通 Git clone、GitHub 的「Download ZIP」及自动生成的「Source code」归档没有这个额外的 `RELEASE.json`，不要把它们与项目发布工具生成的附件混淆。
+
+### 公开仓库中的配置边界
+
+`.gitignore`、`.gitattributes` 和发布工具共同防止通常的误提交及误打包；公开仓库只应包含 `.env.example` 这样的空白模板。不要上传真实 `.env`、`credentials.csv`、私钥或运行快照，也不要把整个部署目录直接压缩上传。
+
+如果密钥曾进入 Git 提交或公开附件，删除文件和添加忽略规则不足以解决泄漏，应立即停用或撤销受影响的密钥，换新后验证，再处理历史文件。
