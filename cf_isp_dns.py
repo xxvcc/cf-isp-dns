@@ -7,17 +7,66 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import signal
+import stat
 import sys
 import time
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 LINES = {'default': 'default_view', 'dianxin': 'Dianxin', 'liantong': 'Liantong', 'yidong': 'Yidong'}
 SOURCE = 'https://raw.githubusercontent.com/xingpingcn/enhanced-FaaS-in-China/main/Cf.json'
 RANGES = 'https://www.cloudflare.com/ips-v4/'
+RUN_TIMEOUT = 150
+DEFAULT_STATE_DIR = '/var/lib/cf-isp-dns'
+SNAPSHOT_KEEP = 100
+SNAPSHOT_MAX_FILES = 1024
+SNAPSHOT_MAX_BYTES = 16 * 1024 * 1024
+
+
+class HTTPSOnlyRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme.lower() != 'https':
+            raise ValueError('Upstream redirect must use HTTPS')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class DeadlineExceeded(BaseException):
+    """Escape ordinary HTTP/SDK retries when the complete command runs out of time."""
+
+
+@contextmanager
+def deadline(seconds=RUN_TIMEOUT):
+    if seconds <= 0:
+        raise ValueError('Runtime limit must be positive')
+
+    def expired(signum, frame):
+        raise DeadlineExceeded('Sync exceeded its total runtime limit; inspect plan before retrying')
+
+    started = time.monotonic()
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    previous_timer = signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, expired)
+    limit = min(seconds, previous_timer[0]) if previous_timer[0] else seconds
+    signal.setitimer(signal.ITIMER_REAL, limit)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        if previous_timer[0]:
+            remaining = max(0.000001, previous_timer[0] - (time.monotonic() - started))
+            signal.setitimer(signal.ITIMER_REAL, remaining, previous_timer[1])
 
 
 def fetch(url):
-    with urlopen(Request(url, headers={'User-Agent': 'cf-isp-dns/0.1'}), timeout=15) as response:
+    if urlsplit(url).scheme.lower() != 'https':
+        raise ValueError('Upstream URL must use HTTPS')
+    opener = build_opener(HTTPSOnlyRedirectHandler())
+    with opener.open(Request(url, headers={'User-Agent': 'cf-isp-dns/0.2.0'}), timeout=15) as response:
+        if urlsplit(response.geturl()).scheme.lower() != 'https':
+            raise ValueError('Upstream response must use HTTPS')
         raw = response.read(131073)
     if len(raw) > 131072:
         raise ValueError('Oversized upstream response')
@@ -51,7 +100,7 @@ def target_host(value):
     return name + '.'
 
 
-def changes(host, ttl, desired, current):
+def managed_records(host, desired, current):
     lines = {}
     for row in current:
         if row['name'].lower() != host:
@@ -64,6 +113,17 @@ def changes(host, ttl, desired, current):
         if line in lines or row['status'] != 'ACTIVE' or row.get('weight') == 0 or row.get('alias_target') or row.get('health_check_id'):
             raise ValueError(f'{line}: multiple, inactive or special records require review')
         lines[line] = row
+    return lines
+
+
+def record_state(row):
+    fields = ('id', 'type', 'line', 'status', 'ttl', 'weight', 'description', 'alias_target', 'health_check_id')
+    return {**{key: row.get(key) for key in fields}, 'name': row['name'].lower(),
+            'records': sorted(set(row['records']))}
+
+
+def changes(host, ttl, desired, current):
+    lines = managed_records(host, desired, current)
     result = []
     for line, values in desired.items():
         row = lines.get(line)
@@ -89,7 +149,7 @@ class Huawei:
         self.client = dns.DnsClient.new_builder().with_credentials(auth).with_region(region).with_http_config(config).build()
 
     def read(self):
-        request = self.dns.ShowRecordSetByZoneRequest(zone_id=self.zone, name=self.host, limit=500)
+        request = self.dns.ShowRecordSetByZoneRequest(zone_id=self.zone, name=self.host, search_mode='equal', limit=500)
         page = self.client.show_record_set_by_zone(request)
         if page.metadata is None or len(page.recordsets) != page.metadata.total_count:
             raise ValueError('Incomplete Huawei Cloud record list')
@@ -100,9 +160,14 @@ class Huawei:
                                                          ttl=item['ttl'], records=item['records'], status='ENABLE', weight=1)
         self.client.create_record_set_with_line(self.dns.CreateRecordSetWithLineRequest(zone_id=self.zone, body=body))
 
-    def batch(self, items):
-        # Preserve existing per-record settings while updating only the managed values.
-        rows = {r['id']: r for r in self.read()}
+    def batch(self, items, expected):
+        # Recheck the complete managed set, including unchanged lines, before writing.
+        before = managed_records(self.host, LINES.values(), expected)
+        fresh = managed_records(self.host, LINES.values(), self.read())
+        if ({line: record_state(row) for line, row in before.items()} !=
+                {line: record_state(row) for line, row in fresh.items()}):
+            raise ValueError('Record changed since planning; rerun')
+        rows = {r['id']: r for r in fresh.values()}
         updates = []
         for item in items:
             row = rows[item['id']]
@@ -114,7 +179,7 @@ class Huawei:
         self.client.batch_update_record_set_with_line(self.dns.BatchUpdateRecordSetWithLineRequest(zone_id=self.zone, body=body))
 
 
-def sync(backend, host, ttl, desired, mode, save=None):
+def sync(backend, host, ttl, desired, mode, journal=None):
     current = backend.read()
     plan = changes(host, ttl, desired, current)
     if mode == 'plan' or not plan:
@@ -122,30 +187,123 @@ def sync(backend, host, ttl, desired, mode, save=None):
     missing = [row for row in plan if row['id'] is None]
     if missing and mode != 'bootstrap':
         raise ValueError('Missing record sets: run plan, then bootstrap once')
-    if save:
-        save(current)
-    for item in missing:
-        backend.create(item)
+    if journal:
+        journal.save_before(current)
     existing = [item for item in plan if item['id'] is not None]
     if existing:
-        backend.batch(existing)
+        backend.batch(existing, current)
+    for item in missing:
+        # This narrows the race, but the API offers no cross-writer compare-and-set.
+        fresh = managed_records(host, desired, backend.read())
+        if item['line'] in fresh:
+            raise ValueError('Record appeared since planning; inspect plan before retrying bootstrap')
+        backend.create(item)
     for attempt in range(10):
         rows = backend.read()
         managed = [r for r in rows if r['type'] == 'A' and r['line'] in desired]
         if all(r['status'] == 'ACTIVE' for r in managed) and not changes(host, ttl, desired, rows):
+            if journal:
+                journal.confirm()
             return plan
         if attempt < 9:
             time.sleep(2)
     raise RuntimeError('Huawei accepted the write; readback did not converge. Check plan before retrying.')
 
 
+class SnapshotJournal:
+    def __init__(self, directory_fd, zone, host):
+        self.directory_fd = directory_fd
+        self.zone, self.host = zone, host
+        self.payload = None
+        self.attempt = None
+
+    def _snapshots(self):
+        snapshots = []
+        with os.scandir(self.directory_fd) as entries:
+            for entry in entries:
+                if entry.name != 'last-before.json' and not (
+                        entry.name.startswith(('before-', 'confirmed-before-', '.confirmed-'))
+                        and entry.name.endswith('.json')):
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077:
+                    raise ValueError('Recovery snapshots must be private regular files with one link')
+                snapshots.append((entry.name, info))
+        return snapshots
+
+    def _prune_confirmed(self, preserve=None):
+        # Only names produced after successful readback are eligible for deletion.
+        confirmed = [item for item in self._snapshots()
+                     if re.fullmatch(r'confirmed-before-[0-9]+-[0-9a-f]{32}\.json', item[0])]
+        confirmed.sort(key=lambda item: (item[0] == preserve, item[1].st_mtime_ns, item[0]), reverse=True)
+        for name, _ in confirmed[SNAPSHOT_KEEP:]:
+            os.unlink(name, dir_fd=self.directory_fd)
+        if len(confirmed) > SNAPSHOT_KEEP:
+            os.fsync(self.directory_fd)
+
+    def _write_new(self, prefix, payload):
+        name = f'{prefix}-{time.time_ns()}-{secrets.token_hex(16)}.json'
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open(name, flags, 0o600, dir_fd=self.directory_fd)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.fsync(self.directory_fd)
+        return name
+
+    def save_before(self, current):
+        payload = json.dumps({'zone': self.zone, 'host': self.host, 'saved_at': time.time(),
+                              'records': current}, indent=2)
+        self._prune_confirmed()
+        snapshots = self._snapshots()
+        # Reserve both the attempt and the temporary last-before replacement.
+        if (len(snapshots) + 2 > SNAPSHOT_MAX_FILES or
+                sum(info.st_size for _, info in snapshots) + 2 * len(payload.encode('utf-8')) > SNAPSHOT_MAX_BYTES):
+            raise ValueError('Recovery snapshot limit reached; archive old unresolved snapshots before retrying')
+        self.attempt = self._write_new('before', payload)
+        self.payload = payload
+
+    def confirm(self):
+        if self.payload is None:
+            raise RuntimeError('No prepared recovery snapshot')
+        name = self._write_new('.confirmed', self.payload)
+        try:
+            os.replace(name, 'last-before.json', src_dir_fd=self.directory_fd, dst_dir_fd=self.directory_fd)
+            os.fsync(self.directory_fd)
+        finally:
+            try:
+                os.unlink(name, dir_fd=self.directory_fd)
+            except FileNotFoundError:
+                pass
+        confirmed = f'confirmed-{self.attempt}'
+        os.rename(self.attempt, confirmed, src_dir_fd=self.directory_fd, dst_dir_fd=self.directory_fd)
+        os.fsync(self.directory_fd)
+        self._prune_confirmed(preserve=confirmed)
+
+
 @contextmanager
 def locked_state():
-    folder = Path(os.getenv('DNS_STATE_DIR', '.state'))
+    configured = os.getenv('DNS_STATE_DIR', DEFAULT_STATE_DIR)
+    folder = Path(configured)
+    if not configured.strip() or not folder.is_absolute():
+        raise ValueError('DNS_STATE_DIR must be a nonempty absolute path')
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (folder/'sync.lock').open('a') as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield folder
+    # systemd's StateDirectory may be reached through its /var/lib/private symlink.
+    directory_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        if stat.S_IMODE(os.fstat(directory_fd).st_mode) & 0o077:
+            raise ValueError('State directory must have mode 0700')
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        fd = os.open('sync.lock', flags, 0o600, dir_fd=directory_fd)
+        with os.fdopen(fd, 'r+') as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077:
+                raise ValueError('State lock must be a private regular file with one link')
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield directory_fd
+    finally:
+        os.close(directory_fd)
 
 
 def main():
@@ -168,19 +326,16 @@ def main():
     if mode == 'plan':
         plan = sync(backend, host, ttl, desired, mode)
     else:
-        with locked_state() as folder:
-            def save(current):
-                target = folder/'last-before.json'
-                tmp = folder/'last-before.tmp'
-                tmp.write_text(json.dumps({'zone': zone, 'host': host, 'records': current}, indent=2))
-                tmp.replace(target)
-            plan = sync(backend, host, ttl, desired, mode, save)
+        with locked_state() as directory_fd:
+            journal = SnapshotJournal(directory_fd, zone, host)
+            plan = sync(backend, host, ttl, desired, mode, journal)
     print(json.dumps({'mode': mode, 'host': host, 'changes': plan}, indent=2))
 
 
 if __name__ == '__main__':
     try:
-        main()
-    except Exception as exc:
+        with deadline():
+            main()
+    except (Exception, DeadlineExceeded) as exc:
         print(f'Error: {exc}', file=sys.stderr)
         sys.exit(1)

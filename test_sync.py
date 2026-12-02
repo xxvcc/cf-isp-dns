@@ -31,9 +31,9 @@ class FakeCloud:
 
     def create(self, item):
         self.created.append(item)
-        self.records.append(record(item['line'], item['records']))
+        self.records.append(dict(record(item['line'], item['records']), ttl=item['ttl']))
 
-    def batch(self, items):
+    def batch(self, items, expected):
         self.updated.append(items)
         for item in items:
             next(r for r in self.records if r['id'] == item['id']).update(records=item['records'], ttl=item['ttl'])
@@ -88,16 +88,16 @@ class SyncTests(unittest.TestCase):
         backend.client = Mock()
         before = record('Dianxin', ['104.16.1.10'])
         backend.read = lambda: [before]
-        plan = changes(HOST, 300, source(), [before])
+        plan = changes(HOST, 600, source(), [before])
         creating = next(item for item in plan if item['line'] == 'default_view')
         backend.create(creating)
         create = backend.client.create_record_set_with_line.call_args.args[0]
-        self.assertEqual((create.zone_id, create.body.name, create.body.line, create.body.records),
-                         ('test-zone', HOST, 'default_view', creating['records']))
+        self.assertEqual((create.zone_id, create.body.name, create.body.line, create.body.records, create.body.ttl),
+                         ('test-zone', HOST, 'default_view', creating['records'], 600))
         changing = next(item for item in plan if item['line'] == 'Dianxin')
-        backend.batch([changing])
+        backend.batch([changing], [before])
         edit = backend.client.batch_update_record_set_with_line.call_args.args[0].body.recordsets[0]
-        self.assertEqual((edit.id, edit.ttl, edit.records, edit.weight), ('Dianxin', 300, changing['records'], 1))
+        self.assertEqual((edit.id, edit.ttl, edit.records, edit.weight), ('Dianxin', 600, changing['records'], 1))
 
 
 if __name__ == '__main__':

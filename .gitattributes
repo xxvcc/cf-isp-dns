@@ -1,0 +1,13 @@
+# Keep deployment secrets and local runtime data out of git archive.
+.env export-ignore
+.env.* export-ignore
+*.env export-ignore
+.env.example -export-ignore
+credentials*.csv export-ignore
+*.pem export-ignore
+*.key export-ignore
+.state export-ignore
+.venv export-ignore
+__pycache__ export-ignore
+*.py[cod] export-ignore
+.DS_Store export-ignore

@@ -5,9 +5,10 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+TimeoutStartSec=180s
 DynamicUser=yes
 WorkingDirectory=/opt/cf-isp-dns
-EnvironmentFile=/etc/cf-isp-dns.env
+EnvironmentFile=/opt/cf-isp-dns/.env
 Environment=DNS_STATE_DIR=/var/lib/cf-isp-dns
 StateDirectory=cf-isp-dns
 StateDirectoryMode=0700
