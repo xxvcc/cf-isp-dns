@@ -1,0 +1,12 @@
+[Unit]
+Description=Deliver pending DNS alerts and check heartbeat every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+RandomizedDelaySec=5s
+AccuracySec=1s
+Persistent=true
+Unit=cf-isp-dns-alert.service
+
+[Install]
+WantedBy=timers.target

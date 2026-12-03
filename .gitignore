@@ -9,4 +9,10 @@ credentials*.csv
 *.pem
 *.key
 .state/
+.alert-state/
+cf-isp-dns-alerts/
+alerts.json
+alerts.lock
+delivery.lock
+.alerts-*.tmp
 .DS_Store

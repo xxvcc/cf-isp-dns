@@ -26,7 +26,9 @@ class ReleaseTests(unittest.TestCase):
         (self.repo / 'VERSION').write_text('0.2.0\n')
         (self.repo / 'program.py').write_text('print("example")\n')
         (self.repo / '.gitignore').write_text('.env\n.state/\n.venv/\n')
-        (self.repo / '.env.example').write_text('HUAWEICLOUD_ACCESS_KEY=\nHUAWEICLOUD_SECRET_KEY=\n')
+        (self.repo / '.env.example').write_text(
+            'HUAWEICLOUD_ACCESS_KEY=\nHUAWEICLOUD_SECRET_KEY=\n'
+            'TG_ENABLED=false\nTG_BOT_TOKEN=\nTG_CHAT_ID=\nTG_MESSAGE_THREAD_ID=\n')
         self.commit()
         self.git('tag', 'v0.2.0')
 
@@ -93,7 +95,8 @@ class ReleaseTests(unittest.TestCase):
     def test_tracked_secret_symlink_and_populated_template_are_rejected(self):
         for kind in ['secret', 'symlink', 'template', 'before-1-test.json',
                      'confirmed-before-1-test.json', '.confirmed-1-test.json',
-                     'last-before.json', 'sync.lock']:
+                     'last-before.json', 'sync.lock', 'alerts.json', 'alerts.lock', 'delivery.lock',
+                     '.alerts-test.tmp', '.alert-state/private.json', 'cf-isp-dns-alerts/private.json']:
             with self.subTest(kind=kind):
                 if kind == 'secret':
                     path = self.repo / 'credentials.csv'
@@ -106,10 +109,24 @@ class ReleaseTests(unittest.TestCase):
                     path.write_text('HUAWEICLOUD_SECRET_KEY=FAKE_TEST_SECRET\n')
                 else:
                     path = self.repo / kind
+                    path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text('runtime state')
                 self.commit()
                 self.git('tag', '-f', 'v0.2.0')
                 with self.assertRaises(ValueError):
+                    build_release(self.repo, self.output)
+                self.git('reset', '--hard', 'HEAD^')
+                self.git('tag', '-f', 'v0.2.0')
+        self.assertFalse(self.output.exists())
+
+    def test_telegram_credentials_and_destination_must_be_empty_in_template(self):
+        for field, value in [('TG_BOT_TOKEN', '123456:FAKE_TEST_TOKEN'),
+                             ('TG_CHAT_ID', '-1001234567890'), ('TG_MESSAGE_THREAD_ID', '42')]:
+            with self.subTest(field=field):
+                (self.repo / '.env.example').write_text(f'{field}={value}\n')
+                self.commit()
+                self.git('tag', '-f', 'v0.2.0')
+                with self.assertRaisesRegex(ValueError, 'must be empty'):
                     build_release(self.repo, self.output)
                 self.git('reset', '--hard', 'HEAD^')
                 self.git('tag', '-f', 'v0.2.0')

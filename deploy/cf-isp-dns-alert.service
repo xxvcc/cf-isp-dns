@@ -1,0 +1,25 @@
+[Unit]
+Description=Deliver DNS Telegram alerts and check the local sync heartbeat
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30s
+DynamicUser=yes
+User=cf-isp-dns
+WorkingDirectory=/opt/cf-isp-dns
+EnvironmentFile=-/opt/cf-isp-dns/.env
+Environment=DNS_ALERT_STATE_DIR=/var/lib/cf-isp-dns-alerts
+Environment=DNS_ALERT_RUNTIME_DIR=/run/cf-isp-dns-alerts
+StateDirectory=cf-isp-dns-alerts
+StateDirectoryMode=0700
+RuntimeDirectory=cf-isp-dns-alerts
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/cf-isp-dns/cf_dns_alerts.py watchdog
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict

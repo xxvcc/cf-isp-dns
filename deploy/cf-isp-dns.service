@@ -2,15 +2,18 @@
 Description=Sync per-ISP Cloudflare addresses to Huawei Cloud DNS
 Wants=network-online.target
 After=network-online.target
+OnFailure=cf-isp-dns-alert-failure.service
 
 [Service]
 Type=oneshot
 TimeoutStartSec=180s
 DynamicUser=yes
+User=cf-isp-dns
 WorkingDirectory=/opt/cf-isp-dns
 EnvironmentFile=/opt/cf-isp-dns/.env
 Environment=DNS_STATE_DIR=/var/lib/cf-isp-dns
-StateDirectory=cf-isp-dns
+Environment=DNS_ALERT_STATE_DIR=/var/lib/cf-isp-dns-alerts
+StateDirectory=cf-isp-dns cf-isp-dns-alerts
 StateDirectoryMode=0700
 UMask=0077
 ExecStart=/opt/cf-isp-dns/.venv/bin/python /opt/cf-isp-dns/cf_isp_dns.py apply

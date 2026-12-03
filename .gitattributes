@@ -7,6 +7,12 @@ credentials*.csv export-ignore
 *.pem export-ignore
 *.key export-ignore
 .state export-ignore
+.alert-state export-ignore
+cf-isp-dns-alerts export-ignore
+alerts.json export-ignore
+alerts.lock export-ignore
+delivery.lock export-ignore
+.alerts-*.tmp export-ignore
 .venv export-ignore
 __pycache__ export-ignore
 *.py[cod] export-ignore

@@ -2,7 +2,7 @@
 
 将公共 Cloudflare 优选 IPv4 列表同步到华为云 DNS，为**一个主机名**维护默认、电信、联通、移动四组 A 记录。适合在 Linux 服务器上通过 systemd 定时运行。
 
-程序使用华为云官方 Python SDK，只在地址或 TTL 有变化时提交更新；写入前保存恢复快照，写入后回读确认。配置保存在项目目录的 `.env`，迁移服务器时可独立转移。
+程序使用华为云官方 Python SDK，只在地址或 TTL 有变化时提交更新；写入前保存恢复快照，写入后回读确认。支持可选的 Telegram 重要故障与恢复通知。配置保存在项目目录的 `.env`，迁移服务器时可独立转移。
 
 - 数据源：[enhanced-FaaS-in-China](https://github.com/xingpingcn/enhanced-FaaS-in-China) / [Cf.json 原始文件](https://raw.githubusercontent.com/xingpingcn/enhanced-FaaS-in-China/main/Cf.json)
 - 地址校验：[Cloudflare 官方 IPv4 网段](https://www.cloudflare.com/ips/)
@@ -17,6 +17,7 @@
 - [填写配置文件](#填写配置文件)
 - [首次验证与创建记录](#首次验证与创建记录)
 - [启用定时运行](#启用定时运行)
+- [Telegram 故障通知](#telegram-故障通知)
 - [日常维护与故障排查](#日常维护与故障排查)
 - [快照与恢复](#快照与恢复)
 - [升级与迁移服务器](#升级与迁移服务器)
@@ -179,7 +180,7 @@ cd /opt/cf-isp-dns
 
 源码和虚拟环境由 root 管理，目录应允许服务用户遍历，源码应允许读取；普通目录 `0755`、源码文件 `0644` 即可。不要把整个项目递归改为 `0600`。虚拟环境应使用系统 Python 创建，避免解释器指向 `/root` 中的 Python；服务的 `ProtectHome=yes` 会阻止访问这些路径。
 
-服务器需要通过 HTTPS 访问 GitHub 原始文件、Cloudflare 网段列表和华为云 API。程序没有需要对公网开放的监听端口。
+服务器需要通过 HTTPS 访问 GitHub 原始文件、Cloudflare 网段列表和华为云 API；启用通知后还需访问 `api.telegram.org`。程序没有需要对公网开放的监听端口。
 
 ## 填写配置文件
 
@@ -193,7 +194,7 @@ fi
 test -f .env && test ! -L .env && chown root:root .env && chmod 600 .env
 ```
 
-用编辑器打开 `/opt/cf-isp-dns/.env`，补全空值。以下示例采用国际站区域，中国站需改为 `cn-north-4`：
+用编辑器打开 `/opt/cf-isp-dns/.env`，补全 DNS 和华为凭证的必需项。Telegram 默认关闭，相关空值可暂时保留。以下示例采用国际站区域，中国站需改为 `cn-north-4`：
 
 ```dotenv
 DNS_HOST=cfip.example.com
@@ -273,7 +274,7 @@ export DNS_STATE_DIR=/var/lib/cf-isp-dns
 
 ```sh
 cd /opt/cf-isp-dns
-install -m 644 deploy/cf-isp-dns.service deploy/cf-isp-dns.timer /etc/systemd/system/
+install -m 644 deploy/*.service deploy/*.timer /etc/systemd/system/
 systemctl daemon-reload
 systemctl start cf-isp-dns.service
 systemctl show cf-isp-dns.service -p Result -p ExecMainStatus
@@ -292,6 +293,131 @@ systemctl list-timers --all cf-isp-dns.timer
 
 **这是一次性任务，不是常驻进程。** 服务成功结束后显示 `inactive (dead)` 是正常现象；应检查上次执行结果，以及定时器是否为 `active (waiting)`。不需要对 `cf-isp-dns.service` 执行 `enable`。
 
+## Telegram 故障通知
+
+通知默认关闭。启用后，DNS 进程只记录本地事件，独立的通知任务负责发送；Telegram 超时不会拖住 DNS 更新。程序不会发送正常运行、无变化或普通 IP 更新消息。
+
+### 1. 创建机器人并取得聊天 ID
+
+1. 在 Telegram 打开官方 [@BotFather](https://t.me/BotFather)，发送 `/newbot`，按提示创建一个供本程序使用的机器人，保存得到的 **Bot token**。
+2. 打开刚创建的机器人，发送 `/start`。机器人不能主动向从未与它开始聊天的用户发送私信。
+3. 获取私聊的 `chat_id`。下面的命令通过隐藏输入读取 token，只显示聊天类型、聊天 ID 和可选主题 ID，不打印消息内容或 token。
+
+**仅对刚创建、尚未交给其他程序的专用机器人执行下面的查询。** 已有 webhook 或轮询程序管理的机器人应从其现有配置获取聊天 ID；不要用额外的 `getUpdates` 干扰消息处理，也不要删除它的 webhook。
+
+```sh
+python3 - <<'PY'
+import getpass
+import json
+import re
+import urllib.request
+
+token = getpass.getpass('Bot token（隐藏输入）: ')
+if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token):
+    raise SystemExit('Token 格式不正确。')
+
+def call(method):
+    request = urllib.request.Request(
+        'https://api.telegram.org/bot' + token + '/' + method,
+        data=b'{}', headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            result = json.load(response)
+    except Exception:
+        raise SystemExit('Telegram 请求失败；请检查网络和 Token。') from None
+    if result.get('ok') is not True:
+        raise SystemExit('Telegram 拒绝了请求；请检查机器人配置。')
+    return result['result']
+
+if call('getWebhookInfo').get('url'):
+    raise SystemExit('该机器人已设置 webhook，请使用现有配置中的聊天 ID。')
+found = set()
+for update in call('getUpdates'):
+    message = update.get('message', {})
+    chat = message.get('chat', {})
+    if 'id' in chat:
+        found.add((chat.get('type', ''), chat['id'], message.get('message_thread_id')))
+for kind, chat_id, thread_id in sorted(found, key=str):
+    print('type:', kind, 'chat_id:', chat_id, 'message_thread_id:', thread_id)
+if not found:
+    print('未找到消息，请先向新机器人发送 /start，再运行查询。')
+PY
+```
+
+私聊使用对应的 `chat_id`，主题 ID 留空。如果使用自己管理的群组，将机器人加入目标群组并向它发送命令，从该群的更新中取得 ID；主题群还需填写对应的 `message_thread_id`。群 ID 通常为负数，不能去掉负号。
+
+### 2. 填写本地配置并验证发送
+
+在 `/opt/cf-isp-dns/.env` 中设置：
+
+```dotenv
+TG_ENABLED=true
+TG_BOT_TOKEN=
+TG_CHAT_ID=
+TG_MESSAGE_THREAD_ID=
+TG_FAILURE_THRESHOLD=3
+TG_REMINDER_SECONDS=21600
+TG_HEARTBEAT_SECONDS=1800
+```
+
+补全 token 和聊天 ID；`TG_MESSAGE_THREAD_ID` 仅主题群需要。配置中的空值是占位符，不是可用凭证。文件仍应由 root 所有、权限 `0600`，不要提交到 Git，也不要把含 token 的 API URL 粘贴进终端历史或故障工单。
+
+| 配置项 | 默认值与含义 |
+| --- | --- |
+| `TG_ENABLED` | `false`；设为 `true` 后启用 |
+| `TG_BOT_TOKEN` | BotFather 签发的 token，启用时必填 |
+| `TG_CHAT_ID` | 接收消息的私聊或群组 ID，启用时必填 |
+| `TG_MESSAGE_THREAD_ID` | 可选；群组主题 ID |
+| `TG_FAILURE_THRESHOLD` | `3`；短暂网络故障和并发冲突的连续失败轮数 |
+| `TG_REMINDER_SECONDS` | `21600`；同一未恢复故障的提醒间隔，默认 6 小时 |
+| `TG_HEARTBEAT_SECONDS` | `1800`；本机任务运行心跳缺失阈值，默认 30 分钟 |
+
+按前文加载自己维护的 `.env` 后，发送一条明确标注为测试的消息：
+
+```sh
+cd /opt/cf-isp-dns
+set -a
+. ./.env
+set +a
+python3 cf_dns_alerts.py test
+```
+
+测试命令只发送通知，不运行同步、不修改 DNS。收到测试消息后启用通知定时器：
+
+```sh
+systemctl enable --now cf-isp-dns-alert.timer
+systemctl start cf-isp-dns-alert.service
+systemctl list-timers --all cf-isp-dns.timer cf-isp-dns-alert.timer
+journalctl -u cf-isp-dns-alert.service -u cf-isp-dns-alert-failure.service -n 50 --no-pager
+```
+
+通知定时器每分钟检查一次待发消息和本机运行心跳，附加最多 5 秒随机延迟；严重故障不等待累计轮数，但实际投递仍受调度和网络影响。同步失败时的 `OnFailure` 处理会尝试立即发送，并对应用已经记录的同次失败去重。普通发送每次最多处理 3 条消息，单次请求超时 5 秒、整个通知命令上限 25 秒，systemd 上限 30 秒；失败消息保留，后续按退避时间重试，不在一次运行中反复请求。收到 Telegram 限流响应时尊重其重试时间。
+
+### 3. 推送规则与排查
+
+| 事件 | 默认规则 |
+| --- | --- |
+| 已提交 DNS 写入，但超时、连接中断或回读不一致 | 立即严重告警，明确解析状态待核实 |
+| 华为认证/权限错误、必要配置缺失或非法 | 立即告警 |
+| 托管记录缺失、重复、禁用、CNAME 或其他冲突 | 立即告警 |
+| 数据超过 3 小时有效期、候选超出 Cloudflare 网段、关键分组异常 | 立即告警 |
+| 快照、状态目录权限、磁盘或配额异常 | 立即告警，并区分写入前失败和 DNS 已核验后的快照失败 |
+| 临时网络故障、接口限流/5xx、持续锁冲突或并发修改 | 连续 3 轮后告警；当前 10 分钟周期下，首次到第三次约 20 分钟 |
+| 程序启动失败、异常退出 | systemd 失败处理兜底；已开始写入时按状态不确定处理 |
+| 超过 30 分钟没有任务运行心跳 | 本机通知定时器告警 |
+
+同一主机名、同一故障持久去重；持续未恢复时默认每 6 小时提醒一次。曾成功通知的故障，在对应检查证明恢复后发送一条恢复消息。若故障已达到通知条件，但 Telegram 不可用，恢复后会补发一条明确标注“已恢复”的历史故障消息，不会把它当成仍在发生的故障。未达到阈值的短暂失败不发送恢复消息。**成功且没有 DNS 变化也算健康**，不能用“上次 IP 变化时间”判断任务停摆。程序不会因为某个无关检查通过就宣布所有故障恢复。
+
+通知只包含受控的故障摘要、域名、阶段、线路、失败次数和相关时间，不直接发送 SDK 原始异常、响应正文、华为凭证或 Telegram token。先查看 TG 消息中的影响描述：写入前拒绝通常保留现有解析；请求已经发出但未确认时不能假定云端没有变化。DNS API 检查成功也不等于实际业务 HTTP 可用，本项目没有内置业务访问探测。
+
+告警状态位于 `/var/lib/cf-isp-dns-alerts`（目录 `0700`，文件 `0600`），与 DNS 恢复快照分开；`alerts.json` 保存计数、事故和待发消息，`alerts.lock` 和 `delivery.lock` 分别保护状态更新与发送任务。不要删除状态来“清除错误”，也不要提交或公开这些文件。手动诊断和独立部署可设置 `DNS_ALERT_STATE_DIR`；变更路径时必须同步调整 systemd 的环境和 `StateDirectory` 可写目录。
+
+如果磁盘已满或普通告警状态无法读写，独立通知任务会使用 `/run/cf-isp-dns-alerts` 的临时状态尝试发送一条兜底告警，并对重复故障去重。正常状态恢复后会通知恢复。该目录通常位于内存文件系统，目录和文件权限仍为 `0700`/`0600`；服务退出后保留，服务器重启后重建。可通过 `DNS_ALERT_RUNTIME_DIR` 调整，但要同步修改服务的 `RuntimeDirectory`，并选择与普通状态目录故障独立的可写位置。兜底消息只说明告警存储故障，不会推断 DNS 一定没有修改。
+
+本机通知任务使用系统 `/usr/bin/python3` 和标准库，因此 DNS 虚拟环境损坏时仍有机会报告启动故障。但通知源码、共享 `.env` 或两个告警状态目录均不可读取时，兜底本身也可能失效。**整台服务器断电、断网，或者同步与通知定时器同时停用，需要另一台机器或外部心跳服务检测。** 本版本提供本机运行心跳检测，没有自动配置外部服务。
+
+临时维护时先停用两个定时器并等待任务结束，避免计划停机触发心跳通知；完成后恢复启用。只想关闭通知可将 `TG_ENABLED=false`，然后停用 `cf-isp-dns-alert.timer`，DNS 同步照常运行。
+
 ## 日常维护与故障排查
 
 ### 常用检查
@@ -303,6 +429,10 @@ journalctl -u cf-isp-dns.service -n 100 --no-pager
 # 定时器状态、下次运行时间
 systemctl status cf-isp-dns.timer --no-pager
 systemctl list-timers --all cf-isp-dns.timer
+
+# 通知任务（启用 Telegram 后）
+systemctl status cf-isp-dns-alert.timer --no-pager
+journalctl -u cf-isp-dns-alert.service -u cf-isp-dns-alert-failure.service -n 50 --no-pager
 
 # 立即运行一次正式同步；会在有差异时更新 DNS
 systemctl start cf-isp-dns.service
@@ -320,7 +450,7 @@ dig example.com NS
 
 | 现象或错误 | 检查与处理 |
 | --- | --- |
-| `Error: 'DNS_HOST'` 或缺少其他配置 | 手动命令没有加载 `.env`，或必需项未填写；按首次验证步骤加载 |
+| 缺少 `DNS_HOST` 或其他必需配置 | 手动命令没有加载 `.env`，或必需项未填写；按首次验证步骤加载 |
 | 认证失败、签名错误、401 | 检查 AK/SK 是否来自同一对、是否有效，账号站点与区域、项目 ID 是否匹配，以及服务器时钟 |
 | 403 / 权限不足 | 检查 IAM 用户的查询、更新、创建权限、授权范围及当前授权模式的依赖项；API Explorer 查询 Zone ID 还需 `dns:zone:list` |
 | Zone 不存在、查不到域名 | 检查 Zone ID 是否属于当前账号的公网区域，不要误填记录集 ID、账号 ID 或企业项目 ID |
@@ -335,6 +465,8 @@ dig example.com NS
 | `Recovery snapshot limit reached` | 先停止定时器并等任务结束，核对未确认快照后归档旧历史，再继续 |
 | API 成功但公网结果未变化 | 检查注册商 NS 委派、权威解析和 TTL 缓存；Cloudflare 代理开关也会影响业务域名的实际解析结果 |
 | 服务找不到 Python 或权限不足 | 检查固定安装路径、虚拟环境的解释器位置及目录可遍历权限，避免依赖 `/root` 中的 Python |
+| 没有收到 Telegram 消息 | 检查 `TG_ENABLED`、token、聊天/主题 ID、是否向机器人发送过 `/start`，以及服务器能否访问 `api.telegram.org`；运行通知测试并查看两个通知 service 的日志 |
+| Telegram 限流或发送失败 | 待发消息保留并退避重试；不要连续手动启动通知任务。确认故障仍存在，不要把通知失败误认为 DNS 更新失败 |
 
 ## 快照与恢复
 
@@ -352,11 +484,12 @@ dig example.com NS
 恢复或归档前，先停用定时器并确认当前服务已经结束：
 
 ```sh
-systemctl disable --now cf-isp-dns.timer
+systemctl disable --now cf-isp-dns.timer cf-isp-dns-alert.timer
 systemctl show cf-isp-dns.service -p ActiveState -p SubState -p MainPID
+systemctl show cf-isp-dns-alert.service cf-isp-dns-alert-failure.service -p ActiveState -p MainPID
 ```
 
-等待服务为 `inactive` 或 `failed`，且 `MainPID=0`，同时确认没有手动同步进程。**停止 timer 不会停止已经运行的 service。**
+等待这些服务为 `inactive` 或 `failed`，且 `MainPID=0`，同时确认没有手动同步或通知进程。**停止 timer 不会停止已经运行的 service。** 同步失败还可能触发一次 `OnFailure` 通知处理，应一并等待其退出。
 
 将所需快照与当前云端记录比较，按 zone、主机名、记录 ID 人工恢复地址、TTL 等字段。`bootstrap` 新建的记录不在旧快照中，需要另外核对；程序不会在结果不确定时自动回滚。较旧快照可移到状态目录以外的安全备份位置，未确认快照应先核对结果。
 
@@ -364,6 +497,8 @@ systemctl show cf-isp-dns.service -p ActiveState -p SubState -p MainPID
 
 ```sh
 systemctl enable --now cf-isp-dns.timer
+# 如果 TG_ENABLED=true，也恢复通知定时器
+systemctl enable --now cf-isp-dns-alert.timer
 ```
 
 测试或独立部署可设置 `DNS_STATE_DIR`，必须使用非空绝对路径。标准 systemd 单元固定使用上述目录，不要只在生产 `.env` 中另设一个不匹配的路径。文件锁无法协调其他服务器或云控制台；创建前复查也无法消除最后读取与提交之间的竞态，必须保持单写入者。
@@ -372,20 +507,21 @@ systemctl enable --now cf-isp-dns.timer
 
 ### 在原服务器升级
 
-1. 先阅读目标版本的变更记录，备份现有 `.env` 和恢复快照。
-2. 按上一节停用定时器，等待正在运行的服务及手动任务结束。
-3. 用已核对版本的源码更新安装目录，保留真实 `.env` 和状态目录；依赖发生变化时，重新创建虚拟环境并按新锁文件安装。不要在旧虚拟环境中随意升级单个依赖。
+1. 先阅读目标版本的变更记录，备份现有 `.env`、恢复快照和通知状态。
+2. 按上一节停用同步与通知两个定时器，等待正在运行的服务及手动任务结束；旧版本尚无通知单元时只停止已有单元。
+3. 用已核对版本的源码更新安装目录，保留真实 `.env` 和两个状态目录；依赖发生变化时，重新创建虚拟环境并按新锁文件安装。不要在旧虚拟环境中随意升级单个依赖。
 4. 如果从使用 `/etc/cf-isp-dns.env` 的旧版升级，把原配置安全迁入 `/opt/cf-isp-dns/.env`，核对权限及目标域名，不能用空白模板覆盖。
-5. 重新安装服务单元、执行 `daemon-reload`，加载配置执行 `plan`，确认后手动启动服务，成功再启用定时器。
+5. 安装 `deploy/` 内全部 service/timer 单元、执行 `daemon-reload`，加载配置执行 `plan`，确认后手动启动同步服务，成功再启用同步定时器。0.3.0 新增通知文件和单元，不能只替换 `cf_isp_dns.py`。
+6. 需要 Telegram 通知时，按通知章节补全新增的 `TG_*` 配置、验证测试消息并启用通知定时器；保留旧 `alerts.json` 可继续去重和重试，升级本身不需要清空事故状态。
 
 ### 迁移到另一台服务器
 
 1. 在新机按安装章节准备相同版本源码和**新的** Python 3.11 虚拟环境，不复制旧 `.venv`；它可能含旧机器的绝对路径和平台相关文件。
-2. 通过 SSH/SCP 等安全通道单独传输 `.env`，或为新机签发专用凭证，恢复 root 所有、`0600` 权限。不要把凭证上传到 GitHub。
-3. 在新机加载配置，只执行 `feed` 和 `plan` 核对目标及权限，暂不启动 timer，也不运行 `apply/bootstrap`。
-4. 在旧机停用 timer，等所有写入任务结束；如果之前失败或超时，先核对云端是否已有部分变更。
-5. 备份旧机恢复快照。可以保留 JSON 供恢复参考，但不复制 `sync.lock`、旧动态 UID 权属或整个状态目录符号链接。快照不是新机继续同步的前提。
-6. 在新机安装服务，先手动启动一次，确认成功后启用 timer。云端四组记录已存在时直接复用，不需要重新创建。
+2. 通过 SSH/SCP 等安全通道单独传输 `.env`（包括 TG 配置），或为新机签发专用凭证，恢复 root 所有、`0600` 权限。不要把凭证上传到 GitHub。
+3. 在新机加载配置，只执行 `feed` 和 `plan` 核对目标及权限，暂不启动任何 timer，也不运行 `apply/bootstrap`。
+4. 在旧机停用同步与通知两个 timer，等所有相关任务结束；如果之前失败或超时，先核对云端是否已有部分变更。
+5. 备份旧机恢复快照和告警状态。可以保留 JSON 供恢复参考，但不复制 `sync.lock`、`alerts.lock`、`delivery.lock`、旧动态 UID 权属或整个状态目录符号链接。快照不是新机继续同步的前提。建议新机通知状态从首次健康运行建立，旧事故先人工核对归档；不要同时运行两台机器的通知任务发送重复告警。
+6. 在新机安装全部服务单元，先手动启动同步一次，确认成功后启用同步 timer。云端四组记录已存在时直接复用，不需要重新创建。启用 TG 前发送测试消息，确认新机连通 Telegram 后再启用通知 timer。
 
 始终遵守**先停旧写入者，再启新写入者**。如果修改安装目录，需要同步调整服务单元的 `WorkingDirectory`、`EnvironmentFile` 和 `ExecStart`；保持状态目录与单元的可写目录配置一致。
 
@@ -399,7 +535,7 @@ systemctl enable --now cf-isp-dns.timer
 .venv/bin/python -m unittest -v
 ```
 
-测试不需要真实华为凭证，覆盖输入、同步计划、创建冲突、回读、快照与锁、运行期限及发布归档。发布测试会建立临时 Git 仓库，需要系统已安装 Git。GitHub Actions 在 push 和 pull request 时运行测试。
+测试不需要真实华为或 Telegram 凭证，覆盖输入、同步计划、创建冲突、回读、快照与锁、运行期限、告警去重与重试、恢复以及发布归档。Telegram 发送在离线测试中模拟，不会向真实聊天发送消息。发布测试会建立临时 Git 仓库，需要系统已安装 Git。GitHub Actions 在 push 和 pull request 时运行测试。
 
 SDK 当前锁定官方 `huaweicloudsdkcore/huaweicloudsdkdns 3.1.189`，配合 `pymongo 4.18.3`。选择此组合是因为已检查的 SDK `3.1.224` 精确依赖受 CVE-2026-106435 影响的 PyMongo `4.18.2`。后续升级需同时核对 SDK 依赖约束、请求/响应字段及哈希锁文件。
 
@@ -419,27 +555,27 @@ python3 tools/build_release.py --output-dir /tmp/cf-isp-dns-releases
 - `cf-isp-dns-v<版本>.tar.gz`
 - `cf-isp-dns-v<版本>.SHA256SUMS`
 
-两个包都使用 `cf-isp-dns/` 顶层目录，并包含 `RELEASE.json`，记录版本、Git 提交和各源码文件的 SHA-256。将这些文件作为 GitHub Release 附件发布；它们不包含真实配置、虚拟环境或运行快照。
+两个包都使用 `cf-isp-dns/` 顶层目录，并包含 `RELEASE.json`，记录版本、Git 提交和各源码文件的 SHA-256。将这些文件作为 GitHub Release 附件发布；它们不包含真实配置、虚拟环境、运行快照或告警状态。
 
 ### 从 Release 附件安装
 
-下载相同版本的 `.tar.gz` 和 `.SHA256SUMS` 到同一目录，以 `0.2.0` 为例：
+下载相同版本的 `.tar.gz` 和 `.SHA256SUMS` 到同一目录，以 `0.3.0` 为例：
 
 ```sh
-test -f cf-isp-dns-v0.2.0.tar.gz
-sha256sum --ignore-missing -c cf-isp-dns-v0.2.0.SHA256SUMS
+test -f cf-isp-dns-v0.3.0.tar.gz
+sha256sum --ignore-missing -c cf-isp-dns-v0.3.0.SHA256SUMS
 ```
 
 校验文件同时列出 ZIP 和 tar.gz；`--ignore-missing` 用于跳过没有下载的那个包。必须看到自己要使用的 `.tar.gz: OK` 才继续。首次安装且目标目录不存在时：
 
 ```sh
-test ! -e /opt/cf-isp-dns && tar -xzf cf-isp-dns-v0.2.0.tar.gz -C /opt
+test ! -e /opt/cf-isp-dns && tar -xzf cf-isp-dns-v0.3.0.tar.gz -C /opt
 ```
 
 然后按安装章节创建虚拟环境和配置文件。普通 Git clone、GitHub 的「Download ZIP」及自动生成的「Source code」归档没有这个额外的 `RELEASE.json`，不要把它们与项目发布工具生成的附件混淆。
 
 ### 公开仓库中的配置边界
 
-`.gitignore`、`.gitattributes` 和发布工具共同防止通常的误提交及误打包；公开仓库只应包含 `.env.example` 这样的空白模板。不要上传真实 `.env`、`credentials.csv`、私钥或运行快照，也不要把整个部署目录直接压缩上传。
+`.gitignore`、`.gitattributes` 和发布工具共同防止通常的误提交及误打包；公开仓库只应包含 `.env.example` 这样的空白模板。不要上传真实 `.env`、`credentials.csv`、私钥、运行快照或告警状态，也不要把整个部署目录直接压缩上传。模板中的 Bot token、聊天 ID、主题 ID 必须留空；这些字段和华为凭证都由发布工具检查。
 
 如果密钥曾进入 Git 提交或公开附件，删除文件和添加忽略规则不足以解决泄漏，应立即停用或撤销受影响的密钥，换新后验证，再处理历史文件。

@@ -36,8 +36,9 @@ def permitted_path(name):
         return True
     for part in path.parts:
         value = part.lower()
-        if (value in {'.git', '.state', '.venv', '__pycache__', '.ds_store'} or
-                value in {'last-before.json', 'sync.lock'} or
+        if (value in {'.git', '.state', '.alert-state', 'cf-isp-dns-alerts', '.venv', '__pycache__', '.ds_store'} or
+                value in {'last-before.json', 'sync.lock', 'alerts.json', 'alerts.lock', 'delivery.lock'} or
+                (value.startswith('.alerts-') and value.endswith('.tmp')) or
                 re.fullmatch(r'(?:before-|confirmed-before-|\.confirmed-).*\.json', value) or
                 value == '.env' or value.startswith('.env.') or
                 value.endswith(('.env', '.pem', '.key', '.pyc', '.pyo')) or
@@ -63,7 +64,7 @@ def source_files(repo, commit):
                 for line in data.decode('utf-8').splitlines():
                     key, sep, value = line.partition('=')
                     if (sep and not key.lstrip().startswith('#') and
-                            re.search(r'(ACCESS_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY|CREDENTIAL)', key, re.I) and
+                            re.search(r'(ACCESS_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY|CREDENTIAL|CHAT_ID|MESSAGE_THREAD_ID)', key, re.I) and
                             value.strip() not in {'', '""', "''"}):
                         raise ValueError('Credential fields in .env.example must be empty')
             files[name] = (data, 0o755 if item.mode & 0o111 else 0o644)
