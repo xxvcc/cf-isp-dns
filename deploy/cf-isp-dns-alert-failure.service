@@ -14,6 +14,8 @@ Environment=DNS_ALERT_STATE_DIR=/var/lib/cf-isp-dns-alerts
 Environment=DNS_ALERT_RUNTIME_DIR=/run/cf-isp-dns-alerts
 StateDirectory=cf-isp-dns-alerts
 StateDirectoryMode=0700
+LogsDirectory=cf-isp-dns
+LogsDirectoryMode=0700
 RuntimeDirectory=cf-isp-dns-alerts
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes

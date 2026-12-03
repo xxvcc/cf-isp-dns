@@ -17,6 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from cf_dns_alerts import Reporter
+from cf_dns_logging import AppLogger, safe_error_fields
 
 LINES = {'default': 'default_view', 'dianxin': 'Dianxin', 'liantong': 'Liantong', 'yidong': 'Yidong'}
 SOURCE = 'https://raw.githubusercontent.com/xingpingcn/enhanced-FaaS-in-China/main/Cf.json'
@@ -41,15 +42,20 @@ class UnconfirmedWrite(RuntimeError):
 
 
 class RunTrace:
-    def __init__(self, reporter):
+    def __init__(self, reporter, logger=None):
         self.reporter = reporter
+        self.logger = logger
         self.stage = 'config'
         self.write_started = False
         self.dns_verified = False
         self.checked = set()
+        self.lines = []
+        self.source_fields = {}
+        self.plan = []
 
     def phase(self, stage, lines=()):
         self.stage = stage
+        self.lines = sorted(set(self.lines) | {line for line in lines if line in LINES.values()})
         if stage == 'write':
             self.write_started = True
             self.dns_verified = False
@@ -64,6 +70,15 @@ class RunTrace:
         elif stage == 'snapshot_ready':
             self.checked.add('storage')
         self.reporter.phase(stage, lines)
+        if self.logger:
+            fields = {'stage': stage, 'lines': self.lines, 'write_started': self.write_started,
+                      'dns_verified': self.dns_verified}
+            if stage == 'write':
+                self.logger.event('INFO', 'dns_write_started', **fields)
+            elif stage == 'verified' and self.write_started:
+                self.logger.event('INFO', 'dns_verified', **fields)
+            else:
+                self.logger.event('DEBUG', 'sync_stage', **fields)
 
 
 def categorize_failure(exc, trace):
@@ -132,7 +147,7 @@ def fetch(url):
     if urlsplit(url).scheme.lower() != 'https':
         raise SyncFailure('source_invalid', 'Upstream URL must use HTTPS')
     opener = build_opener(HTTPSOnlyRedirectHandler())
-    with opener.open(Request(url, headers={'User-Agent': 'cf-isp-dns/0.3.1'}), timeout=15) as response:
+    with opener.open(Request(url, headers={'User-Agent': 'cf-isp-dns/0.4.0'}), timeout=15) as response:
         if urlsplit(response.geturl()).scheme.lower() != 'https':
             raise SyncFailure('source_invalid', 'Upstream response must use HTTPS')
         raw = response.read(131073)
@@ -249,12 +264,21 @@ class Huawei:
         self.client.batch_update_record_set_with_line(self.dns.BatchUpdateRecordSetWithLineRequest(zone_id=self.zone, body=body))
 
 
-def sync(backend, host, ttl, desired, mode, journal=None, progress=None):
+def logged_changes(plan):
+    """Expose only useful DNS changes, never record/zone IDs or provider metadata."""
+    return [{'line': item['line'], 'before': item['before'], 'after': item['records'],
+             'ttl': item['ttl']} for item in plan]
+
+
+def sync(backend, host, ttl, desired, mode, journal=None, progress=None, logger=None):
     progress = progress or (lambda *args: None)
     progress('cloud_read')
     current = backend.read()
     progress('record_validation')
     plan = changes(host, ttl, desired, current)
+    if logger and plan:
+        logger.event('INFO', 'dns_change_planned', changes=logged_changes(plan),
+                     lines=[item['line'] for item in plan])
     if mode == 'plan':
         return plan
     if not plan:
@@ -270,6 +294,8 @@ def sync(backend, host, ttl, desired, mode, journal=None, progress=None):
     if journal:
         progress('snapshot_before', [item['line'] for item in plan])
         journal.save_before(current)
+        if logger:
+            logger.event('DEBUG', 'snapshot_saved', snapshot_file=journal.attempt)
     existing = [item for item in plan if item['id'] is not None]
     if existing:
         progress('cloud_recheck', [item['line'] for item in existing])
@@ -411,13 +437,21 @@ def main():
     parser.add_argument('mode', choices=['feed', 'plan', 'bootstrap', 'apply'], nargs='?', default='plan')
     mode = parser.parse_args().mode
     reporter = Reporter(mode)
-    trace = RunTrace(reporter)
+    logger = AppLogger('sync', mode=mode, run_id=reporter.run_id)
+    trace = RunTrace(reporter, logger)
+    started = time.monotonic()
+    logger.event('INFO', 'sync_started')
     reporter.start()
     try:
         _execute(mode, trace)
     except (Exception, DeadlineExceeded) as exc:
         category = categorize_failure(exc, trace)
         reporter.failure(category)
+        logger.event('ERROR', 'sync_failed', result='failed', category=category,
+                     stage=trace.stage, lines=trace.lines,
+                     duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                     write_started=trace.write_started, dns_verified=trace.dns_verified,
+                     **trace.source_fields, **safe_error_fields(exc))
         # Leave the original exception type intact for callers and tests, while
         # supplying the CLI a safe category rather than exposing SDK responses.
         try:
@@ -427,6 +461,13 @@ def main():
         raise
     else:
         reporter.success(checked=trace.checked)
+        result = ('validated' if mode == 'feed' else 'preview' if mode == 'plan'
+                  else 'updated' if trace.plan else 'no_change')
+        logger.event('INFO', 'sync_finished', result=result,
+                     duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                     changes=logged_changes(trace.plan), lines=trace.lines,
+                     write_started=trace.write_started, dns_verified=trace.dns_verified,
+                     **trace.source_fields)
 
 
 def _execute(mode, trace):
@@ -440,7 +481,11 @@ def _execute(mode, trace):
     networks = [IPv4Network(v) for v in raw_ranges.splitlines() if v.strip()]
     trace.phase('source_validate')
     desired = validate_source(doc, networks, time.time())
+    trace.source_fields = {'source_time': doc['Cf']['update_time'],
+                           'source_age_seconds': int(time.time() - doc['Cf']['update_time']),
+                           'address_counts': {line: len(values) for line, values in desired.items()}}
     trace.phase('source_valid')
+    trace.logger.event('DEBUG', 'source_validated', **trace.source_fields)
     if mode == 'feed':
         print(json.dumps({'updated': doc['Cf']['update_time'], 'lines': desired}, indent=2))
         return
@@ -455,12 +500,14 @@ def _execute(mode, trace):
     backend.progress = trace.phase
     trace.phase('configured')
     if mode == 'plan':
-        plan = sync(backend, host, ttl, desired, mode, progress=trace.phase)
+        plan = sync(backend, host, ttl, desired, mode, progress=trace.phase, logger=trace.logger)
     else:
         trace.phase('lock')
         with locked_state() as directory_fd:
             journal = SnapshotJournal(directory_fd, zone, host)
-            plan = sync(backend, host, ttl, desired, mode, journal, progress=trace.phase)
+            plan = sync(backend, host, ttl, desired, mode, journal, progress=trace.phase,
+                        logger=trace.logger)
+    trace.plan = plan
     print(json.dumps({'mode': mode, 'host': host, 'changes': plan}, indent=2))
 
 

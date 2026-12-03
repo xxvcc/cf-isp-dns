@@ -1,0 +1,10 @@
+/var/log/cf-isp-dns/*.log {
+    daily
+    maxsize 10M
+    rotate 30
+    compress
+    delaycompress
+    missingok
+    notifempty
+    nocreate
+}

@@ -18,6 +18,7 @@
 - [首次验证与创建记录](#首次验证与创建记录)
 - [启用定时运行](#启用定时运行)
 - [Telegram 故障通知](#telegram-故障通知)
+- [应用日志](#应用日志)
 - [日常维护与故障排查](#日常维护与故障排查)
 - [快照与恢复](#快照与恢复)
 - [升级与迁移服务器](#升级与迁移服务器)
@@ -158,12 +159,12 @@ Zone ID 标识华为云 DNS 中的整个公网域名区域，例如 `example.com
 
 ## 安装程序
 
-以下以 **Debian 12、Python 3.11、root 用户**为例。其他 Linux 发行版请使用对应包管理器安装 Python 3.11、venv、CA 证书和 Git；`dnsutils` 提供后续排查用的 `dig`。已经是 root 时可以省略 `sudo -i`。
+以下以 **Debian 12、Python 3.11、root 用户**为例。其他 Linux 发行版请使用对应包管理器安装 Python 3.11、venv、CA 证书、Git 和 logrotate；`dnsutils` 提供后续排查用的 `dig`。已经是 root 时可以省略 `sudo -i`。
 
 ```sh
 sudo -i
 apt-get update
-apt-get install -y python3.11 python3.11-venv ca-certificates git dnsutils
+apt-get install -y python3.11 python3.11-venv ca-certificates git dnsutils logrotate
 umask 022
 ```
 
@@ -188,6 +189,7 @@ cd /opt/cf-isp-dns
 | DNS 恢复快照与同步锁 | `/var/lib/cf-isp-dns` |
 | 告警去重、待发消息与历史状态 | `/var/lib/cf-isp-dns-alerts` |
 | 告警存储故障兜底的临时状态 | `/run/cf-isp-dns-alerts` |
+| 同步与通知应用日志 | `/var/log/cf-isp-dns`（项目内 `logs` 链接可访问） |
 
 如果习惯从 `/root/projects/cf-isp-dns` 进入项目，可以让这个目录路径成为指向 `/opt/cf-isp-dns` 的符号链接。两个入口访问同一份文件；这不是复制，也不是另设一份 `.env`。已有两份目录时，应先暂停两个定时器并等待服务退出，核对源码、配置和虚拟环境，完成备份后再合并，不能直接覆盖尚未核对的目录。
 
@@ -230,6 +232,7 @@ HUAWEICLOUD_SECRET_KEY=
 | `HUAWEICLOUD_PROJECT_ID` | 与区域及账号权限匹配的 IAM 项目 ID，建议明确填写 |
 | `HUAWEICLOUD_ACCESS_KEY` | 下载文件中的 Access Key ID |
 | `HUAWEICLOUD_SECRET_KEY` | 同一对密钥中的 Secret Access Key |
+| `LOG_LEVEL` | 默认 `INFO`；可选 `DEBUG`、`INFO`、`WARNING`、`ERROR`，详见应用日志章节 |
 
 使用简单的字面量 `KEY=value` 格式，不写 `export`，不引用其他变量或 shell 命令。AK 和 SK 必须来自同一对有效密钥。
 
@@ -290,6 +293,11 @@ export DNS_STATE_DIR=/var/lib/cf-isp-dns
 ```sh
 cd /opt/cf-isp-dns
 install -m 644 deploy/*.service deploy/*.timer /etc/systemd/system/
+install -o root -g root -m 644 deploy/cf-isp-dns.logrotate /etc/logrotate.d/cf-isp-dns
+logrotate -d /etc/logrotate.d/cf-isp-dns
+if [ ! -e logs ] && [ ! -L logs ]; then
+    ln -s /var/log/cf-isp-dns logs
+fi
 systemctl daemon-reload
 systemctl start cf-isp-dns.service
 systemctl show cf-isp-dns.service -p Result -p ExecMainStatus
@@ -300,6 +308,7 @@ journalctl -u cf-isp-dns.service -n 50 --no-pager
 
 ```sh
 systemctl enable --now cf-isp-dns.timer
+systemctl enable --now logrotate.timer
 systemctl is-enabled cf-isp-dns.timer
 systemctl list-timers --all cf-isp-dns.timer
 ```
@@ -433,12 +442,57 @@ journalctl -u cf-isp-dns-alert.service -u cf-isp-dns-alert-failure.service -n 50
 
 临时维护时先停用两个定时器并等待任务结束，避免计划停机触发心跳通知；完成后恢复启用。只想关闭通知可将 `TG_ENABLED=false`，然后停用 `cf-isp-dns-alert.timer`，DNS 同步照常运行。
 
+## 应用日志
+
+应用日志记录每轮执行的结果和故障经过，便于核对 DNS 是否修改、通知是否送达 Telegram。systemd journal 同时保留这些事件，并继续负责记录启动失败、异常退出等应用尚未来得及记录的情况。
+
+| 文件 | 记录内容 |
+| --- | --- |
+| `/var/log/cf-isp-dns/sync.log` | 同步开始、数据检查、变更计划、写入与回读结果、最终结果和耗时 |
+| `/var/log/cf-isp-dns/notify.log` | 告警入队、发送结果、Telegram 接受发送、失败与重试、恢复消息 |
+
+每行是一条 JSON（JSONL），包含带时区的时间、日志级别、事件名、`run_id`，并按事件附带运行模式、域名、结果、耗时及事故/通知事件标识。一次同步的事件可通过 `run_id` 关联；通知入队和后续投递通过事件标识关联。**告警进入队列不等于已发送；Telegram 接口接受发送也不是用户已读回执。**
+
+同步结果区分写入前失败、已经提交但尚未确认的写入，以及 DNS 已核验成功后发生的本地快照失败。遇到后两种情况，应结合云端记录和快照核实，不能仅按进程退出码推断云端没有变化。日志供排查使用，不替代恢复快照、告警去重状态或待发队列。
+
+默认 `LOG_LEVEL=INFO` 记录正常同步摘要与实际通知活动，不记录每分钟无事发生的通知轮询。需要排查时可临时在 `.env` 改为 `DEBUG`，增加受控的阶段信息；`WARNING` 和 `ERROR` 可减少正常事件。日志只写入经过筛选的字段，不写华为 AK/SK、Bot token、聊天 ID、完整请求或响应，也不直接记录原始异常文本。域名、IP 和运行时间仍可能属于自己的运维信息，请勿公开整份日志。
+
+### 查看与轮转
+
+按安装步骤建立链接后，项目内 `logs` 指向 `/var/log/cf-isp-dns`。以 root 查看：
+
+```sh
+cd /opt/cf-isp-dns
+tail -n 50 logs/sync.log
+tail -F logs/sync.log
+# 在另一个终端查看通知日志；第一次实际通知活动后才可能创建该文件
+tail -F logs/notify.log
+```
+
+`tail -F` 可以在日志轮转后继续跟踪新文件。日志目录由三个服务共同声明的 `LogsDirectory=cf-isp-dns` 管理，目录权限为 `0700`、日志文件为 `0600`。`DynamicUser` 下可能对应 `/var/log/private/cf-isp-dns`，无需手动移动或递归修改动态用户的目录归属。
+
+项目提供 `deploy/cf-isp-dns.logrotate`，由系统现有的 `logrotate.timer` 维护，不新增项目定时器：每天检查，达到 `10 MiB` 时也可轮转，保留最近 30 份归档，旧文件压缩并延迟一轮压缩。**大小阈值只在 logrotate 执行时检查，不是实时硬上限；30 份归档也不保证恰好覆盖 30 天。** 程序每次追加后关闭文件，轮转使用重命名，由应用以当前服务用户新建下一份文件，不使用 `copytruncate` 或固定动态 UID。
+
+```sh
+logrotate -d /etc/logrotate.d/cf-isp-dns
+systemctl status logrotate.timer --no-pager
+```
+
+`-d` 只检查配置，不实际轮转。现有 `logs` 路径如果已是其他目录或链接，应先核对并归档，不要直接覆盖。
+
+### 手动运行与日志故障
+
+服务从 systemd 自动提供的 `LOGS_DIRECTORY` 获取日志目录。手动命令没有该变量或 `DNS_LOG_DIR` 时，仅向标准错误输出日志，原有标准输出仍可用于读取 JSON 结果。测试和独立运行可将 `DNS_LOG_DIR` 设置为专用可写绝对路径；它优先于 `LOGS_DIRECTORY`。生产自定义目录时必须同步调整服务的日志目录与可写路径配置，不能只修改 `.env`。
+
+日志目录不可写、磁盘满或日志锁争用时，文件日志可能缺失。程序只向标准错误/journal 输出限频诊断，不因此改变 DNS 同步结果，也不会递归触发 Telegram 日志故障告警。排查时应同时查看 journal、实际 DNS 状态和持久状态文件。
+
 ## 日常维护与故障排查
 
 ### 常用检查
 
 ```sh
-# 最近日志
+# 同步应用日志及 systemd 运行日志
+tail -n 50 /opt/cf-isp-dns/logs/sync.log
 journalctl -u cf-isp-dns.service -n 100 --no-pager
 
 # 定时器状态、下次运行时间
@@ -524,9 +578,9 @@ systemctl enable --now cf-isp-dns-alert.timer
 
 1. 先阅读目标版本的变更记录，备份现有 `.env`、恢复快照和通知状态。
 2. 按上一节停用同步与通知两个定时器，等待正在运行的服务及手动任务结束；旧版本尚无通知单元时只停止已有单元。
-3. 用已核对版本的源码更新同一个项目/安装目录；保留 `.git`、真实 `.env` 和两个持久状态目录，不再维护第二份部署副本。依赖发生变化时，重新创建虚拟环境并按新锁文件安装。不要在旧虚拟环境中随意升级单个依赖。
+3. 用已核对版本的源码更新同一个项目/安装目录；保留 `.git`、真实 `.env`、`logs` 链接和两个持久状态目录，不再维护第二份部署副本。依赖发生变化时，重新创建虚拟环境并按新锁文件安装。不要在旧虚拟环境中随意升级单个依赖。
 4. 如果从使用 `/etc/cf-isp-dns.env` 的旧版升级，把原配置安全迁入 `/opt/cf-isp-dns/.env`，核对权限及目标域名，不能用空白模板覆盖。
-5. 安装 `deploy/` 内全部 service/timer 单元、执行 `daemon-reload`，加载配置执行 `plan`，确认后手动启动同步服务，成功再启用同步定时器。0.3.0 新增通知文件和单元，不能只替换 `cf_isp_dns.py`。
+5. 安装 `deploy/` 内全部 service/timer 单元及 logrotate 配置，按启用定时运行章节检查配置、建立 `logs` 链接并执行 `daemon-reload`。加载配置执行 `plan`，确认后手动启动同步服务，检查结果与应用日志，成功再启用同步定时器和系统 `logrotate.timer`。0.4.0 新增 `cf_dns_logging.py`，必须与所有现有模块一同安装，不能只替换 `cf_isp_dns.py`；已有 `.env` 未设置 `LOG_LEVEL` 时默认使用 `INFO`。
 6. 需要 Telegram 通知时，按通知章节补全新增的 `TG_*` 配置、验证测试消息并启用通知定时器；保留旧 `alerts.json` 可继续去重和重试，升级本身不需要清空事故状态。
 
 ### 迁移到另一台服务器
@@ -536,7 +590,9 @@ systemctl enable --now cf-isp-dns-alert.timer
 3. 在新机加载配置，只执行 `feed` 和 `plan` 核对目标及权限，暂不启动任何 timer，也不运行 `apply/bootstrap`。
 4. 在旧机停用同步与通知两个 timer，等所有相关任务结束；如果之前失败或超时，先核对云端是否已有部分变更。
 5. 备份旧机恢复快照和告警状态。可以保留 JSON 供恢复参考，但不复制 `sync.lock`、`alerts.lock`、`delivery.lock`、旧动态 UID 权属或整个状态目录符号链接。快照不是新机继续同步的前提。建议新机通知状态从首次健康运行建立，旧事故先人工核对归档；不要同时运行两台机器的通知任务发送重复告警。
-6. 在新机安装全部服务单元，先手动启动同步一次，确认成功后启用同步 timer。云端四组记录已存在时直接复用，不需要重新创建。启用 TG 前发送测试消息，确认新机连通 Telegram 后再启用通知 timer。
+6. 在新机安装全部服务单元与 logrotate 配置，重新建立指向新机日志目录的 `logs` 链接，先手动启动同步一次，确认成功后启用同步 timer 与系统 `logrotate.timer`。云端四组记录已存在时直接复用，不需要重新创建。启用 TG 前发送测试消息，确认新机连通 Telegram 后再启用通知 timer。
+
+旧日志如需保留，可单独安全归档；它们不是新机启动必需的状态，不要放进源码包。`logs` 只是本机目录入口，在新机重新建立即可。
 
 始终遵守**先停旧写入者，再启新写入者**。如果修改安装目录，需要同步调整服务单元的 `WorkingDirectory`、`EnvironmentFile` 和 `ExecStart`；保持状态目录与单元的可写目录配置一致。
 
@@ -550,7 +606,7 @@ systemctl enable --now cf-isp-dns-alert.timer
 .venv/bin/python -m unittest -v
 ```
 
-测试不需要真实华为或 Telegram 凭证，覆盖输入、同步计划、创建冲突、回读、快照与锁、运行期限、告警去重与重试、恢复以及发布归档。Telegram 发送在离线测试中模拟，不会向真实聊天发送消息。发布测试会建立临时 Git 仓库，需要系统已安装 Git。GitHub Actions 在 push 和 pull request 时运行测试。
+测试不需要真实华为或 Telegram 凭证，覆盖输入、同步计划、创建冲突、回读、快照与锁、运行期限、告警去重与重试、恢复、日志安全与故障隔离以及发布归档。Telegram 发送在离线测试中模拟，不会向真实聊天发送消息。发布测试会建立临时 Git 仓库，需要系统已安装 Git。GitHub Actions 在 push 和 pull request 时运行测试。
 
 SDK 当前锁定官方 `huaweicloudsdkcore/huaweicloudsdkdns 3.1.189`，配合 `pymongo 4.18.3`。选择此组合是因为已检查的 SDK `3.1.224` 精确依赖受 CVE-2026-106435 影响的 PyMongo `4.18.2`。后续升级需同时核对 SDK 依赖约束、请求/响应字段及哈希锁文件。
 
@@ -570,27 +626,27 @@ python3 tools/build_release.py --output-dir /tmp/cf-isp-dns-releases
 - `cf-isp-dns-v<版本>.tar.gz`
 - `cf-isp-dns-v<版本>.SHA256SUMS`
 
-两个包都使用 `cf-isp-dns/` 顶层目录，并包含 `RELEASE.json`，记录版本、Git 提交和各源码文件的 SHA-256。将这些文件作为 GitHub Release 附件发布；它们不包含真实配置、虚拟环境、运行快照或告警状态。
+两个包都使用 `cf-isp-dns/` 顶层目录，并包含 `RELEASE.json`，记录版本、Git 提交和各源码文件的 SHA-256。将这些文件作为 GitHub Release 附件发布；它们不包含真实配置、虚拟环境、运行快照、告警状态或应用日志。`deploy/cf-isp-dns.logrotate` 是公开的轮转配置，会包含在包内。
 
 ### 从 Release 附件安装
 
-下载相同版本的 `.tar.gz` 和 `.SHA256SUMS` 到同一目录，以 `0.3.0` 为例：
+下载相同版本的 `.tar.gz` 和 `.SHA256SUMS` 到同一目录，以 `0.4.0` 为例：
 
 ```sh
-test -f cf-isp-dns-v0.3.0.tar.gz
-sha256sum --ignore-missing -c cf-isp-dns-v0.3.0.SHA256SUMS
+test -f cf-isp-dns-v0.4.0.tar.gz
+sha256sum --ignore-missing -c cf-isp-dns-v0.4.0.SHA256SUMS
 ```
 
 校验文件同时列出 ZIP 和 tar.gz；`--ignore-missing` 用于跳过没有下载的那个包。必须看到自己要使用的 `.tar.gz: OK` 才继续。首次安装且目标目录不存在时：
 
 ```sh
-test ! -e /opt/cf-isp-dns && tar -xzf cf-isp-dns-v0.3.0.tar.gz -C /opt
+test ! -e /opt/cf-isp-dns && tar -xzf cf-isp-dns-v0.4.0.tar.gz -C /opt
 ```
 
 然后按安装章节创建虚拟环境和配置文件。普通 Git clone、GitHub 的「Download ZIP」及自动生成的「Source code」归档没有这个额外的 `RELEASE.json`，不要把它们与项目发布工具生成的附件混淆。
 
 ### 公开仓库中的配置边界
 
-`.gitignore`、`.gitattributes` 和发布工具共同防止通常的误提交及误打包；公开仓库只应包含 `.env.example` 这样的空白模板。不要上传真实 `.env`、`credentials.csv`、私钥、运行快照或告警状态，也不要把整个部署目录直接压缩上传。模板中的 Bot token、聊天 ID、主题 ID 必须留空；这些字段和华为凭证都由发布工具检查。
+`.gitignore`、`.gitattributes` 和发布工具共同防止通常的误提交及误打包；公开仓库只应包含 `.env.example` 这样的空白模板。不要上传真实 `.env`、`credentials.csv`、私钥、运行快照、告警状态、`logs` 目录/链接或轮转日志，也不要把整个部署目录直接压缩上传。模板中的 Bot token、聊天 ID、主题 ID 必须留空；这些字段和华为凭证都由发布工具检查。
 
 如果密钥曾进入 Git 提交或公开附件，删除文件和添加忽略规则不足以解决泄漏，应立即停用或撤销受影响的密钥，换新后验证，再处理历史文件。

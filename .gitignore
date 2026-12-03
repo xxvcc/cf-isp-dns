@@ -1,5 +1,9 @@
 .venv/
 /RELEASE.json
+/logs
+*.log
+*.log.*
+*.log-*
 __pycache__/
 *.py[cod]
 .env

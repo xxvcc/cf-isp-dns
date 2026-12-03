@@ -36,7 +36,8 @@ def permitted_path(name):
         return True
     for part in path.parts:
         value = part.lower()
-        if (value in {'.git', '.state', '.alert-state', 'cf-isp-dns-alerts', '.venv', '__pycache__', '.ds_store'} or
+        if (value in {'.git', '.state', '.alert-state', 'cf-isp-dns-alerts', '.venv', '__pycache__', '.ds_store', 'logs'} or
+                re.search(r'\.log(?:$|[.-])', value) or
                 value in {'last-before.json', 'sync.lock', 'alerts.json', 'alerts.lock', 'delivery.lock'} or
                 (value.startswith('.alerts-') and value.endswith('.tmp')) or
                 re.fullmatch(r'(?:before-|confirmed-before-|\.confirmed-).*\.json', value) or

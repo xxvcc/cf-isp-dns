@@ -82,6 +82,60 @@ class ReleaseTests(unittest.TestCase):
                     path.write_bytes(original)
         self.assertFalse(self.output.exists())
 
+    def test_project_rules_keep_local_logs_and_directory_alias_out_of_releases(self):
+        source = Path(__file__).resolve().parent
+        for name in ['.gitignore', '.gitattributes']:
+            (self.repo / name).write_bytes((source / name).read_bytes())
+        (self.repo / 'deploy').mkdir()
+        (self.repo / 'deploy' / 'cf-isp-dns.logrotate').write_bytes(
+            (source / 'deploy' / 'cf-isp-dns.logrotate').read_bytes())
+        self.commit()
+        self.git('tag', '-f', 'v0.2.0')
+        log_names = ['sync.log', 'notify.log.1', 'sync.log.2.gz', 'notify.log-20261203.gz']
+        for name in log_names:
+            (self.repo / name).write_text('private runtime event\n')
+        for kind in ['directory', 'symlink']:
+            with self.subTest(kind=kind):
+                logs = self.repo / 'logs'
+                if kind == 'directory':
+                    logs.mkdir()
+                    (logs / 'sync.log').write_text('private runtime event\n')
+                else:
+                    target = self.root / 'server-logs'
+                    target.mkdir()
+                    (target / 'notify.log').write_text('private runtime event\n')
+                    logs.symlink_to(target, target_is_directory=True)
+                self.assertEqual(self.git('check-ignore', 'logs'), 'logs')
+                self.assertEqual(self.git('status', '--porcelain', '--untracked-files=all'), '')
+                paths = build_release(self.repo, self.root / kind)
+                with zipfile.ZipFile(paths[0]) as archive:
+                    names = archive.namelist()
+                self.assertIn('cf-isp-dns/deploy/cf-isp-dns.logrotate', names)
+                self.assertFalse(any('/logs/' in name or name.endswith('/logs') for name in names))
+                for name in log_names:
+                    self.assertNotIn('cf-isp-dns/' + name, names)
+                if kind == 'directory':
+                    (logs / 'sync.log').unlink()
+                    logs.rmdir()
+                else:
+                    logs.unlink()
+
+    def test_export_rules_exclude_force_added_logs(self):
+        source = Path(__file__).resolve().parent
+        for name in ['.gitignore', '.gitattributes']:
+            (self.repo / name).write_bytes((source / name).read_bytes())
+        for name in ['logs/private.txt', 'sync.log', 'notify.log.1.gz', 'sync.log-20261203.gz']:
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('private runtime event\n')
+            self.git('add', '-f', name)
+        self.commit()
+        self.git('tag', '-f', 'v0.2.0')
+        paths = build_release(self.repo, self.output)
+        with zipfile.ZipFile(paths[0]) as archive:
+            self.assertFalse(any('private runtime event' in archive.read(name).decode()
+                                 for name in archive.namelist()))
+
     def test_stale_or_missing_tag_is_rejected(self):
         (self.repo / 'program.py').write_text('print("fixed")\n')
         self.commit()
@@ -96,7 +150,9 @@ class ReleaseTests(unittest.TestCase):
         for kind in ['secret', 'symlink', 'template', 'before-1-test.json',
                      'confirmed-before-1-test.json', '.confirmed-1-test.json',
                      'last-before.json', 'sync.lock', 'alerts.json', 'alerts.lock', 'delivery.lock',
-                     '.alerts-test.tmp', '.alert-state/private.json', 'cf-isp-dns-alerts/private.json']:
+                     '.alerts-test.tmp', '.alert-state/private.json', 'cf-isp-dns-alerts/private.json',
+                     'logs/sync.log', 'nested/logs/private.json', 'sync.log', 'notify.log.1',
+                     'sync.log.2.gz', 'notify.log-20261203.gz']:
             with self.subTest(kind=kind):
                 if kind == 'secret':
                     path = self.repo / 'credentials.csv'

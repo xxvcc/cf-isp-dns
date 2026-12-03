@@ -14,11 +14,14 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import ssl
 import stat
 import sys
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from cf_dns_logging import AppLogger, safe_error_fields
 
 
 DEFAULT_STATE_DIR = '/var/lib/cf-isp-dns-alerts'
@@ -66,12 +69,85 @@ class StateError(AlertError):
     """A local notification-state operation failed; never carries raw errors."""
 
 
+class RedirectRefused(AlertError):
+    pass
+
+
 class WorkerDeadline(BaseException):
     pass
 
 
 def warning(message):
     print('Alert: ' + message, file=sys.stderr)
+
+
+def _new_logger(mode, run_id=None):
+    try:
+        return AppLogger('notify', mode=mode, run_id=run_id)
+    except Exception:
+        return None
+
+
+def _log_event(logger, level, event, **fields):
+    # Logging must never change DNS execution, state commits or delivery results.
+    try:
+        if logger is not None:
+            logger.event(level, event, **fields)
+    except Exception:
+        pass
+
+
+def _valid_id(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-fA-F]{32}', value) is not None
+
+
+def _incident_fields(incident, pending=None):
+    pending = pending or {}
+    fields = {
+        'host': safe_host(incident.get('host', '')),
+        'category': incident.get('category'),
+        'incident_id': incident.get('generation'),
+        'stage': incident.get('stage', 'startup'),
+        'lines': incident.get('lines', []),
+        'write_started': bool(incident.get('write_started')),
+        'dns_verified': bool(incident.get('dns_verified')),
+        'consecutive_failures': incident.get('failed_runs', 0),
+    }
+    source = pending.get('source_run_id') or incident.get('source_run_id')
+    if _valid_id(source):
+        fields['source_run_id'] = source
+    if pending:
+        fields.update(event_id=pending.get('id'), event_kind=pending.get('kind'))
+    return fields
+
+
+def _incident_snapshot(state):
+    return {key: (value.get('generation'), value.get('active'),
+                  (value['pending'].get('id'), value['pending'].get('kind'))
+                  if value.get('pending') else None)
+            for key, value in state['incidents'].items()}
+
+
+def _log_transitions(logger, before, state):
+    for key, incident in state['incidents'].items():
+        old_generation, old_active, old_pending = before.get(key, (None, False, None))
+        pending = incident.get('pending')
+        current_pending = (pending.get('id'), pending.get('kind')) if pending else None
+        newly_active = incident.get('active') and (
+            not old_active or old_generation != incident.get('generation'))
+        resolved = old_active and not incident.get('active')
+        fields = _incident_fields(incident, pending)
+        if newly_active and incident['category'] == 'heartbeat':
+            _log_event(logger, 'WARNING', 'heartbeat_missing', **fields)
+        if incident['category'] == 'alert_storage':
+            if newly_active:
+                _log_event(logger, 'ERROR', 'notification_storage_failed', **fields)
+            elif resolved:
+                _log_event(logger, 'INFO', 'notification_storage_recovered', **fields)
+        if resolved and (pending or incident.get('ever_notified')):
+            _log_event(logger, 'INFO', 'alert_resolved', **fields)
+        if current_pending and current_pending != old_pending:
+            _log_event(logger, 'INFO', 'alert_queued', **fields)
 
 
 def enabled(value):
@@ -230,17 +306,26 @@ def save_state(fd, state):
 
 
 @contextmanager
-def transaction(config, now=None, *, nonblocking=False):
+def transaction(config, now=None, *, nonblocking=False, logger=None):
     now = time.time() if now is None else now
     try:
         with directory_fd(config) as fd, file_lock(fd, 'alerts.lock', nonblocking=nonblocking):
             state = load_state(fd, now)
+            try:
+                before = _incident_snapshot(state) if logger is not None else None
+            except Exception:
+                before = None
             yield state
             save_state(fd, state)
     except BlockingIOError:
         raise
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
         raise StateError('Notification state could not be read or persisted') from None
+    if logger is not None and before is not None:
+        try:
+            _log_transitions(logger, before, state)
+        except Exception:
+            pass
 
 
 def host_state(state, host, now):
@@ -262,6 +347,8 @@ def trim_runs(state):
 def queue(incident, kind, now):
     incident['pending'] = {'id': secrets.token_hex(16), 'generation': incident['generation'],
                            'kind': kind, 'due': now, 'attempts': 0}
+    if _valid_id(incident.get('source_run_id')):
+        incident['pending']['source_run_id'] = incident['source_run_id']
 
 
 def activate(state, config, host, category, now, run=None, count_failure=True):
@@ -283,6 +370,8 @@ def activate(state, config, host, category, now, run=None, count_failure=True):
     incident['failed_runs'] = status['failed_runs']
     incident['last_success'] = status['last_success']
     if run:
+        if _valid_id(run.get('source_run_id')):
+            incident['source_run_id'] = run['source_run_id']
         incident['stage'] = run.get('stage', 'startup')
         incident['lines'] = run.get('lines', [])
         incident['write_started'] = bool(run.get('write_started'))
@@ -325,6 +414,7 @@ class Reporter:
         self.enabled = False
         self.mode = mode
         self.run_id = secrets.token_hex(16)
+        self.logger = _new_logger(mode, self.run_id)
         self._stage = 'startup'
         self._lines = []
         self._write_started = False
@@ -343,7 +433,7 @@ class Reporter:
             return False
         try:
             now = time.time()
-            with transaction(self.config, now, nonblocking=True) as state:
+            with transaction(self.config, now, nonblocking=True, logger=self.logger) as state:
                 callback(state, now)
             return True
         except Exception:
@@ -352,6 +442,7 @@ class Reporter:
 
     def _new_run(self, state, now):
         run = {'host': self.config.host, 'mode': self.mode, 'invocation': self.invocation,
+               'source_run_id': self.run_id,
                'started': now, 'stage': self._stage, 'lines': list(self._lines),
                'write_started': self._write_started, 'dns_verified': self._dns_verified,
                'status': 'running', 'finished': None}
@@ -418,13 +509,15 @@ class Reporter:
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise AlertError('Telegram redirects are refused')
+        raise RedirectRefused('Telegram redirects are refused')
 
 
 @dataclass(frozen=True)
 class Delivery:
     ok: bool
     retry_after: int = 0
+    reason: str = field(default='', compare=False)
+    http_status: int | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -450,6 +543,7 @@ def retry_after(payload, headers=None):
 
 def send_message(config, message, silent=False):
     """No exception includes the token-bearing URL or the response body."""
+    status = None
     try:
         config.validate_delivery()
         payload = {'chat_id': config.chat_id, 'text': message[:3500],
@@ -460,13 +554,18 @@ def send_message(config, message, silent=False):
                           data=json.dumps(payload, ensure_ascii=False).encode(),
                           headers={'Content-Type': 'application/json'}, method='POST')
         with build_opener(NoRedirect()).open(request, timeout=HTTP_TIMEOUT) as response:
+            status = getattr(response, 'status', None)
+            status = status if isinstance(status, int) and 100 <= status <= 599 else None
             raw = response.read(16385)
             if len(raw) > 16384:
-                return Delivery(False)
+                return Delivery(False, reason='body_too_large', http_status=status)
             result = json.loads(raw)
             if not isinstance(result, dict):
-                return Delivery(False)
-            return Delivery(result.get('ok') is True, retry_after(result, response.headers))
+                return Delivery(False, reason='invalid_response', http_status=status)
+            accepted = result.get('ok') is True
+            reason = 'accepted' if accepted else (
+                'rate_limited' if result.get('error_code') == 429 else 'api_rejected')
+            return Delivery(accepted, retry_after(result, response.headers), reason, status)
     except HTTPError as error:
         try:
             raw = error.read(16385)
@@ -479,9 +578,27 @@ def send_message(config, message, silent=False):
             delay = 0
         finally:
             error.close()
-        return Delivery(False, delay)
+        reason = ('rate_limited' if error.code == 429 else
+                  'api_rejected' if error.code in {401, 403} else 'http_error')
+        return Delivery(False, delay, reason, error.code)
+    except RedirectRefused:
+        return Delivery(False, reason='redirect_refused')
+    except AlertError:
+        return Delivery(False, reason='configuration')
+    except TimeoutError:
+        return Delivery(False, reason='timeout')
+    except ssl.SSLError:
+        return Delivery(False, reason='tls_error')
+    except URLError as error:
+        reason = ('timeout' if isinstance(error.reason, TimeoutError) else
+                  'tls_error' if isinstance(error.reason, ssl.SSLError) else 'network_error')
+        return Delivery(False, reason=reason)
+    except (ConnectionError, OSError):
+        return Delivery(False, reason='network_error')
+    except (ValueError, UnicodeError):
+        return Delivery(False, reason='invalid_response', http_status=status)
     except Exception:
-        return Delivery(False)
+        return Delivery(False, reason='unknown_error')
 
 
 def timestamp(value):
@@ -490,8 +607,14 @@ def timestamp(value):
     return datetime.fromtimestamp(value, BEIJING).strftime('%Y-%m-%d %H:%M:%S 北京时间')
 
 
-def message_for(incident, kind):
+def message_for(incident, kind, event=None):
     level, cause, advice = CATEGORIES[incident['category']]
+    references = []
+    if _valid_id(incident.get('generation')):
+        references.append('故障编号：' + incident['generation'][:12])
+    source = (event or {}).get('source_run_id') or incident.get('source_run_id')
+    if _valid_id(source):
+        references.append('运行编号：' + source[:12])
     if kind in {'recovery', 'resolved'}:
         duration = max(0, int((incident['resolved_at'] - incident['first_seen']) / 60))
         return '\n'.join([
@@ -500,7 +623,7 @@ def message_for(incident, kind):
             '已恢复：' + cause, '恢复时间：' + timestamp(incident['resolved_at']),
             f'持续时间：约 {duration} 分钟',
             '此消息仅表示该项故障恢复；其他故障会分别通知。',
-        ])
+        ] + references)
     if incident['category'] == 'alert_storage':
         impact = '告警状态无法可靠保存，不能据此确认 DNS 是否已修改或同步成功。'
     elif incident['category'] in {'service', 'write_uncertain'}:
@@ -522,13 +645,14 @@ def message_for(incident, kind):
                   f'本类故障累计出现：{incident["count"]} 次',
                   f'连续失败任务：{incident.get("failed_runs", incident["count"])} 次',
                   '最后成功：' + timestamp(incident['last_success']), '', '建议：' + advice])
-    return '\n'.join(parts)
+    return '\n'.join(parts + references)
 
 
-def flush(config=None, *, now=None, sender=None, budget=None):
+def flush(config=None, *, now=None, sender=None, budget=None, logger=None):
     config = config or Config.from_env()
     if not config.enabled:
         return True
+    logger = logger if logger is not None else _new_logger('flush')
     config.validate_delivery()
     sender = sender or send_message
     budget = budget if budget is not None else DeliveryBudget()
@@ -540,7 +664,7 @@ def flush(config=None, *, now=None, sender=None, budget=None):
                 if budget.remaining <= 0:
                     break
                 moment = clock()
-                with transaction(config, moment) as state:
+                with transaction(config, moment, logger=logger) as state:
                     for incident in state['incidents'].values():
                         if (incident['active'] and incident['ever_notified'] and not incident['pending'] and
                                 moment - incident['notified_at'] >= config.reminder):
@@ -553,12 +677,24 @@ def flush(config=None, *, now=None, sender=None, budget=None):
                         item[1]['pending']['kind'] != 'alert',
                         item[1]['category'] != 'write_uncertain', item[1]['pending']['due']))
                     event = dict(incident['pending'])
-                    message = message_for(incident, event['kind'])
+                    message = message_for(incident, event['kind'], event)
+                    fields = _incident_fields(incident, event)
+                    fields['attempt'] = event['attempts'] + 1
                 # Never hold alerts.lock during a network call: Reporter stays fast.
                 budget.remaining -= 1
                 delivered = sender(config, message, silent=event['kind'] == 'recovery')
+                delivery_fields = dict(fields, reason=delivered.reason or (
+                    'accepted' if delivered.ok else 'unknown_error'))
+                if delivered.http_status is not None:
+                    delivery_fields['http_status'] = delivered.http_status
+                if delivered.retry_after:
+                    delivery_fields['retry_after'] = delivered.retry_after
+                _log_event(logger, 'INFO' if delivered.ok else 'WARNING',
+                           'telegram_accepted' if delivered.ok else 'telegram_delivery_failed',
+                           **delivery_fields)
                 moment = clock()
-                with transaction(config, moment) as state:
+                retry_fields = None
+                with transaction(config, moment, logger=logger) as state:
                     incident = state['incidents'].get(key)
                     if not incident or incident['generation'] != event['generation']:
                         continue
@@ -579,34 +715,44 @@ def flush(config=None, *, now=None, sender=None, budget=None):
                         attempts = min(incident['pending']['attempts'] + 1, 20)
                         delay = max(min(60 * 2**(attempts - 1), 3600), delivered.retry_after)
                         incident['pending'].update(attempts=attempts, due=moment + delay)
+                        retry_fields = dict(fields, next_retry_at=moment + delay,
+                                            retry_after=delay)
                         all_ok = False
-                        warning('Telegram delivery failed; a bounded retry is queued')
+                if retry_fields is not None:
+                    warning('Telegram delivery failed; a bounded retry is queued')
+                    _log_event(logger, 'WARNING', 'telegram_retry_scheduled', **retry_fields)
     except BlockingIOError:
         return True
     return all_ok
 
 
-def service_failure(config=None, *, now=None, invocation=None):
+def service_failure(config=None, *, now=None, invocation=None, logger=None):
     config = config or Config.from_env()
     if not config.enabled:
         return
+    logger = logger if logger is not None else _new_logger('service-failure')
     now = time.time() if now is None else now
     invocation = os.getenv('MONITOR_INVOCATION_ID', '') if invocation is None else invocation
     if not re.fullmatch(r'[0-9a-fA-F]{32}', invocation):
         invocation = ''
-    with transaction(config, now) as state:
-        candidates = [run for run in state['runs'].values()
+    with transaction(config, now, logger=logger) as state:
+        candidates = [(run_id, run) for run_id, run in state['runs'].items()
                       if run['host'] == config.host and (not invocation or run['invocation'] == invocation)]
-        run = max(candidates, key=lambda item: item['started']) if candidates else None
+        candidate = max(candidates, key=lambda item: item[1]['started']) if candidates else None
+        run = candidate[1] if candidate else None
+        if candidate and _valid_id(candidate[0]):
+            run.setdefault('source_run_id', candidate[0])
         if run and run['status'] != 'running' and (invocation or now - run['finished'] < 300):
             return  # The application already recorded this invocation's outcome.
         if run and not invocation and now - run['started'] > 300:
             run = None
         if run is None:
+            run_id = secrets.token_hex(16)
             run = {'host': config.host, 'mode': 'apply', 'invocation': invocation,
+                   'source_run_id': run_id,
                    'started': now, 'stage': 'startup', 'lines': [], 'write_started': False,
                    'dns_verified': False, 'status': 'running', 'finished': None}
-            state['runs'][secrets.token_hex(16)] = run
+            state['runs'][run_id] = run
             trim_runs(state)
             host_state(state, config.host, now)['last_started'] = now
         category = ('storage' if run.get('dns_verified') else
@@ -616,12 +762,13 @@ def service_failure(config=None, *, now=None, invocation=None):
         activate(state, config, config.host, category, now, run)
 
 
-def watchdog(config=None, *, now=None):
+def watchdog(config=None, *, now=None, logger=None):
     config = config or Config.from_env()
     if not config.enabled:
         return
+    logger = logger if logger is not None else _new_logger('watchdog')
     now = time.time() if now is None else now
-    with transaction(config, now) as state:
+    with transaction(config, now, logger=logger) as state:
         status = host_state(state, config.host, now)
         baseline = status['last_started'] if status['last_started'] is not None else status['created']
         if now - baseline > config.heartbeat:
@@ -632,7 +779,7 @@ def watchdog(config=None, *, now=None):
             resolve(state, config.host, {'heartbeat'}, now)
 
 
-def emergency_storage(config, failed, *, now=None, sender=None, budget=None):
+def emergency_storage(config, failed, *, now=None, sender=None, budget=None, logger=None):
     """Record only notification-storage health in independent runtime storage.
 
     This is called by the worker, never the DNS process. There is no recursive
@@ -640,12 +787,13 @@ def emergency_storage(config, failed, *, now=None, sender=None, budget=None):
     Runtime storage survives worker restarts, but resets after a host reboot.
     """
     moment = time.time() if now is None else now
+    logger = logger if logger is not None else _new_logger('watchdog')
     fallback = replace(config, directory=config.runtime_directory)
     if fallback.directory.resolve() == config.directory.resolve():
         raise StateError('Emergency state must use a separate runtime directory')
     if not failed and not os.path.lexists(fallback.directory / 'alerts.json'):
         return True
-    with transaction(fallback, moment) as state:
+    with transaction(fallback, moment, logger=logger) as state:
         key = config.host + '|alert_storage'
         if failed:
             if not state['incidents'].get(key, {}).get('active'):
@@ -654,34 +802,39 @@ def emergency_storage(config, failed, *, now=None, sender=None, budget=None):
                 state['incidents'][key]['last_seen'] = moment
         else:
             resolve(state, config.host, {'alert_storage'}, moment)
-    return flush(fallback, now=now, sender=sender, budget=budget)
+    return flush(fallback, now=now, sender=sender, budget=budget, logger=logger)
 
 
-def run_worker(command, config, *, now=None, sender=None):
+def run_worker(command, config, *, now=None, sender=None, logger=None):
     """Share one request budget across primary and emergency deliveries."""
     config.validate_delivery()
+    logger = logger if logger is not None else _new_logger(command)
     budget = DeliveryBudget()
     try:
         if command == 'service-failure':
-            service_failure(config, now=now)
+            service_failure(config, now=now, logger=logger)
         elif command == 'watchdog':
-            watchdog(config, now=now)
+            watchdog(config, now=now, logger=logger)
         else:
             # A busy delivery lock must not be mistaken for verified recovery
             # of the primary state when the caller requested only a flush.
-            with transaction(config, now):
+            with transaction(config, now, logger=logger):
                 pass
-        normal_ok = flush(config, now=now, sender=sender, budget=budget)
+        normal_ok = flush(config, now=now, sender=sender, budget=budget, logger=logger)
     except StateError:
+        _log_event(logger, 'ERROR', 'notify_worker_failed', reason='state_unavailable')
         warning('Primary notification state is unavailable; trying independent runtime storage')
         try:
-            emergency_storage(config, True, now=now, sender=sender, budget=budget)
+            emergency_storage(config, True, now=now, sender=sender, budget=budget, logger=logger)
         except Exception:
+            _log_event(logger, 'ERROR', 'notify_worker_failed', reason='emergency_state_unavailable')
             warning('Emergency notification state is unavailable; external monitoring is required')
         return False
     try:
-        emergency_ok = emergency_storage(config, False, now=now, sender=sender, budget=budget)
+        emergency_ok = emergency_storage(config, False, now=now, sender=sender, budget=budget,
+                                         logger=logger)
     except Exception:
+        _log_event(logger, 'ERROR', 'notify_worker_failed', reason='emergency_state_unavailable')
         warning('Emergency notification state could not be checked')
         return False
     return normal_ok and emergency_ok
@@ -692,6 +845,7 @@ def main(argv=None):
     parser.add_argument('command', choices=['flush', 'watchdog', 'service-failure', 'test'])
     args = parser.parse_args(argv)
     os.umask(0o077)
+    logger = _new_logger(args.command)
 
     def expired(signum, frame):
         raise WorkerDeadline()
@@ -708,18 +862,29 @@ def main(argv=None):
         if args.command == 'test':
             result = send_message(config, '✅ cf-isp-dns 通知测试\n域名：' + config.host +
                                   '\n此消息仅验证 Telegram 通知通道。')
+            _log_event(logger, 'INFO' if result.ok else 'WARNING',
+                       'telegram_accepted' if result.ok else 'telegram_delivery_failed',
+                       event_kind='test', reason=result.reason or (
+                           'accepted' if result.ok else 'unknown_error'),
+                       http_status=result.http_status, retry_after=result.retry_after)
             if not result.ok:
-                raise AlertError('Telegram test delivery failed')
+                warning('Telegram test delivery failed')
+                return 1
             print('Telegram test message delivered')
             return 0
-        return 0 if run_worker(args.command, config) else 1
+        return 0 if run_worker(args.command, config, logger=logger) else 1
     except WorkerDeadline:
+        _log_event(logger, 'ERROR', 'notify_worker_failed', reason='runtime_limit')
         warning('Notification worker reached its runtime limit; pending deliveries remain queued')
         return 1
     except AlertError as error:
+        _log_event(logger, 'ERROR', 'notify_worker_failed', reason='configuration',
+                   **safe_error_fields(error))
         warning(str(error))
         return 1
-    except Exception:
+    except Exception as error:
+        _log_event(logger, 'ERROR', 'notify_worker_failed', reason='internal_error',
+                   **safe_error_fields(error))
         warning('Notification worker failed; inspect private state and local configuration')
         return 1
     finally:

@@ -1,4 +1,8 @@
 # Keep deployment secrets and local runtime data out of git archive.
+/logs export-ignore
+*.log export-ignore
+*.log.* export-ignore
+*.log-* export-ignore
 .env export-ignore
 .env.* export-ignore
 *.env export-ignore

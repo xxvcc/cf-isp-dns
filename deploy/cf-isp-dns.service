@@ -15,6 +15,8 @@ Environment=DNS_STATE_DIR=/var/lib/cf-isp-dns
 Environment=DNS_ALERT_STATE_DIR=/var/lib/cf-isp-dns-alerts
 StateDirectory=cf-isp-dns cf-isp-dns-alerts
 StateDirectoryMode=0700
+LogsDirectory=cf-isp-dns
+LogsDirectoryMode=0700
 UMask=0077
 ExecStart=/opt/cf-isp-dns/.venv/bin/python /opt/cf-isp-dns/cf_isp_dns.py apply
 NoNewPrivileges=yes
