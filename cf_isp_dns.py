@@ -132,7 +132,7 @@ def fetch(url):
     if urlsplit(url).scheme.lower() != 'https':
         raise SyncFailure('source_invalid', 'Upstream URL must use HTTPS')
     opener = build_opener(HTTPSOnlyRedirectHandler())
-    with opener.open(Request(url, headers={'User-Agent': 'cf-isp-dns/0.3.0'}), timeout=15) as response:
+    with opener.open(Request(url, headers={'User-Agent': 'cf-isp-dns/0.3.1'}), timeout=15) as response:
         if urlsplit(response.geturl()).scheme.lower() != 'https':
             raise SyncFailure('source_invalid', 'Upstream response must use HTTPS')
         raw = response.read(131073)
