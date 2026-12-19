@@ -16,6 +16,22 @@ import time
 import zipfile
 
 
+# These files define a runnable release.  Git attributes are still allowed to
+# exclude local data and optional project files, but they must not be able to
+# silently remove the synchronizer, its notification worker, or deployment
+# metadata from an otherwise successful package.
+REQUIRED_FILES = frozenset({
+    '.env.example', '.gitattributes', '.gitignore', 'CHANGELOG.md', 'README.md',
+    'VERSION', 'requirements.in', 'requirements.txt',
+    'cf_isp_dns.py', 'cf_dns_alerts.py', 'cf_dns_logging.py',
+    'deploy/cf-isp-dns.service', 'deploy/cf-isp-dns.timer',
+    'deploy/cf-isp-dns-alert.service',
+    'deploy/cf-isp-dns-alert-failure.service',
+    'deploy/cf-isp-dns-alert.timer', 'deploy/cf-isp-dns.logrotate',
+    'tools/build_release.py',
+})
+
+
 def git(repo, *args):
     result = subprocess.run(['git', '-C', str(repo), *args], capture_output=True)
     if result.returncode:
@@ -30,7 +46,11 @@ def require_clean(repo):
 
 def permitted_path(name):
     path = PurePosixPath(name)
-    if path.is_absolute() or '..' in path.parts or str(path) != name or not path.parts:
+    # A backslash is a literal character in POSIX Git paths, but many archive
+    # extractors treat it as a separator.  Reject it to keep the package safe
+    # when it is unpacked on a different platform.
+    if (path.is_absolute() or '..' in path.parts or str(path) != name or
+            '\\' in name or not path.parts):
         return False
     if name == '.env.example':
         return True
@@ -69,6 +89,9 @@ def source_files(repo, commit):
                             value.strip() not in {'', '""', "''"}):
                         raise ValueError('Credential fields in .env.example must be empty')
             files[name] = (data, 0o755 if item.mode & 0o111 else 0o644)
+    missing = sorted(REQUIRED_FILES - files.keys())
+    if missing:
+        raise ValueError('Source archive is missing required files: ' + ', '.join(missing))
     return files
 
 

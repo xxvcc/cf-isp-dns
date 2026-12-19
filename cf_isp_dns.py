@@ -1,7 +1,8 @@
-"""Synchronize a single Huawei Cloud DNS hostname from a per-ISP IPv4 feed."""
+"""Synchronize one or two Huawei Cloud DNS hostnames from a per-ISP IPv4 feed."""
 import argparse
 from contextlib import contextmanager
 import fcntl
+import hashlib
 from ipaddress import IPv4Address, IPv4Network
 import json
 import os
@@ -20,7 +21,10 @@ from cf_dns_alerts import Reporter
 from cf_dns_logging import AppLogger, safe_error_fields
 
 LINES = {'default': 'default_view', 'dianxin': 'Dianxin', 'liantong': 'Liantong', 'yidong': 'Yidong'}
-SOURCE = 'https://raw.githubusercontent.com/xingpingcn/enhanced-FaaS-in-China/main/Cf.json'
+# cfhub publishes the voted, ECH-tested pools as a small JSON API.  The
+# synchronizer consumes only its published IPv4 pools below.  IPv6 and pools
+# for lines that Huawei DNS does not manage are deliberately ignored.
+SOURCE = 'https://cfhub.1molchuan.top/api/v1/pools'
 RANGES = 'https://www.cloudflare.com/ips-v4/'
 RUN_TIMEOUT = 150
 DEFAULT_STATE_DIR = '/var/lib/cf-isp-dns'
@@ -50,10 +54,59 @@ class RunTrace:
         self.dns_verified = False
         self.checked = set()
         self.lines = []
+        self.host = None
+        self.notified_host = None
+        self.host_started = False
+        self.host_plans = []
         self.source_fields = {}
         self.plan = []
 
-    def phase(self, stage, lines=()):
+    def _select_host(self):
+        setter = getattr(type(self.reporter), 'set_host', None)
+        changed = setter(self.reporter, self.host) if setter else False
+        if changed and self.logger and hasattr(self.reporter, 'run_id'):
+            self.logger.run_id = self.reporter.run_id
+        if changed or self.notified_host != self.host:
+            self.host_started = False
+        self.notified_host = self.host
+        return changed
+
+    def _notify_host(self):
+        self._select_host()
+        if not self.host_started:
+            self.reporter.start()
+            self.host_started = True
+        # Apply/bootstrap deliberately delay durable notification state until
+        # a host is selected.  Replay the current trace after that late start
+        # so a preflight failure is attributed to its real stage instead of
+        # being persisted as a generic startup failure.
+        self.reporter.phase(self.stage, self.lines)
+
+    def begin_host(self, host, notify=True):
+        """Start an independent trace for one managed hostname."""
+        self.host = host
+        self.stage = 'configured'
+        self.write_started = False
+        self.dns_verified = False
+        self.lines = []
+        self._select_host()
+        if notify:
+            if not self.host_started:
+                self.reporter.start()
+                self.host_started = True
+
+    def end_host(self, items=(), mode='apply'):
+        """Persist a successful result before moving to the next host."""
+        self.reporter.success(checked=self.checked)
+        if self.logger:
+            result = 'preview' if mode == 'plan' else 'updated' if items else 'no_change'
+            self.logger.event('INFO', 'sync_host_finished', host=self.host, result=result,
+                              changes=logged_changes(items), lines=[item['line'] for item in items],
+                              write_started=self.write_started, dns_verified=self.dns_verified)
+
+    def phase(self, stage, lines=(), host=None, record=True):
+        if host is not None and host != self.host:
+            self.begin_host(host)
         self.stage = stage
         self.lines = sorted(set(self.lines) | {line for line in lines if line in LINES.values()})
         if stage == 'write':
@@ -69,10 +122,13 @@ class RunTrace:
             self.checked.update({'source_invalid', 'source_stale'})
         elif stage == 'snapshot_ready':
             self.checked.add('storage')
-        self.reporter.phase(stage, lines)
+        if record:
+            self.reporter.phase(stage, lines)
         if self.logger:
             fields = {'stage': stage, 'lines': self.lines, 'write_started': self.write_started,
                       'dns_verified': self.dns_verified}
+            if self.host:
+                fields['host'] = self.host
             if stage == 'write':
                 self.logger.event('INFO', 'dns_write_started', **fields)
             elif stage == 'verified' and self.write_started:
@@ -99,8 +155,10 @@ def categorize_failure(exc, trace):
         if getattr(exc, 'status_code', None) in (401, 403):
             return 'auth'
         return 'network'
-    if trace.stage in {'source_fetch', 'ranges_fetch', 'source_parse', 'ranges_parse'}:
+    if trace.stage in {'source_fetch', 'ranges_fetch'}:
         return 'network'
+    if trace.stage in {'source_parse', 'ranges_parse'}:
+        return 'source_invalid'
     if trace.stage == 'source_validate':
         return 'source_invalid'
     if isinstance(exc, (DeadlineExceeded, TimeoutError, ConnectionError, HTTPError, URLError)):
@@ -110,8 +168,20 @@ def categorize_failure(exc, trace):
 
 class HTTPSOnlyRedirectHandler(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urlsplit(newurl).scheme.lower() != 'https':
-            raise SyncFailure('source_invalid', 'Upstream redirect must use HTTPS')
+        try:
+            target = urlsplit(newurl)
+            origin = urlsplit(req.full_url)
+            target_host = (target.hostname or '').lower().rstrip('.')
+            origin_host = (origin.hostname or '').lower().rstrip('.')
+            target_port = target.port
+            origin_port = origin.port
+        except ValueError:
+            raise SyncFailure('source_invalid', 'Upstream redirect URL is invalid') from None
+        if (target.scheme.lower() != 'https' or origin.scheme.lower() != 'https' or
+                not target_host or target_host != origin_host or
+                target_port not in (None, 443) or origin_port not in (None, 443) or
+                target.username or target.password or origin.username or origin.password):
+            raise SyncFailure('source_invalid', 'Upstream redirect must preserve the HTTPS origin')
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -144,43 +214,145 @@ def deadline(seconds=RUN_TIMEOUT):
 
 
 def fetch(url):
-    if urlsplit(url).scheme.lower() != 'https':
+    try:
+        parsed = urlsplit(url)
+        parsed_port = parsed.port
+    except ValueError:
+        raise SyncFailure('source_invalid', 'Upstream URL is invalid') from None
+    if (parsed.scheme.lower() != 'https' or not parsed.hostname or
+            parsed_port not in (None, 443) or parsed.username or parsed.password):
         raise SyncFailure('source_invalid', 'Upstream URL must use HTTPS')
     opener = build_opener(HTTPSOnlyRedirectHandler())
-    with opener.open(Request(url, headers={'User-Agent': 'cf-isp-dns/0.4.0'}), timeout=15) as response:
-        if urlsplit(response.geturl()).scheme.lower() != 'https':
-            raise SyncFailure('source_invalid', 'Upstream response must use HTTPS')
+    with opener.open(Request(url, headers={'User-Agent': 'cf-isp-dns/0.5.0'}), timeout=15) as response:
+        try:
+            final = urlsplit(response.geturl())
+            final_host = (final.hostname or '').lower().rstrip('.')
+            origin_host = parsed.hostname.lower().rstrip('.')
+            final_port = final.port
+        except ValueError:
+            raise SyncFailure('source_invalid', 'Upstream response URL is invalid') from None
+        if (final.scheme.lower() != 'https' or final_host != origin_host or
+                final_port not in (None, 443) or final.username or final.password):
+            raise SyncFailure('source_invalid', 'Upstream response must preserve the HTTPS origin')
         raw = response.read(131073)
     if len(raw) > 131072:
         raise SyncFailure('source_invalid', 'Oversized upstream response')
-    return raw.decode('utf-8')
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        raise SyncFailure('source_invalid', 'Upstream response is not valid UTF-8') from None
 
 
-def validate_source(doc, networks, now):
-    snapshot = doc['Cf']
-    stamp = snapshot['update_time']
+def _validate_source_time(stamp, now):
     if type(stamp) is not int or not -300 <= now - stamp <= 10800:
         raise SyncFailure('source_stale', 'Feed timestamp is stale or outside clock tolerance')
+
+
+def _validate_addresses(values, networks, label):
+    if not isinstance(values, list) or not 1 <= len(values) <= 50:
+        raise SyncFailure('source_invalid', f'{label}: expected 1–50 addresses')
+    addresses = set()
+    for value in values:
+        if not isinstance(value, str):
+            raise SyncFailure('source_invalid', f'{label}: invalid address type')
+        try:
+            addresses.add(IPv4Address(value))
+        except ValueError:
+            raise SyncFailure('source_invalid', f'{label}: invalid IPv4 address') from None
+    if not all(any(address in net for net in networks) for address in addresses):
+        raise SyncFailure('source_invalid', f'{label}: address outside the published Cloudflare IPv4 ranges')
+    return [str(address) for address in sorted(addresses)]
+
+
+def _validate_legacy_source(doc, networks, now):
+    snapshot = doc['Cf']
+    stamp = snapshot['update_time']
+    _validate_source_time(stamp, now)
     desired = {}
     for key, line in LINES.items():
         values = snapshot['result'][key]
-        if not isinstance(values, list) or not 1 <= len(values) <= 50:
-            raise SyncFailure('source_invalid', f'{key}: expected 1–50 addresses')
-        if not all(isinstance(v, str) for v in values):
-            raise SyncFailure('source_invalid', f'{key}: invalid address type')
-        addresses = {IPv4Address(v) for v in values}
-        if not all(any(address in net for net in networks) for address in addresses):
-            raise SyncFailure('source_invalid', f'{key}: address outside the published Cloudflare IPv4 ranges')
-        desired[line] = [str(a) for a in sorted(addresses)]
+        desired[line] = _validate_addresses(values, networks, key)
     return desired
 
 
+def _validate_cfhub_source(doc, networks, now):
+    """Convert cfhub's published IPv4 pools to the four Huawei DNS lines."""
+    _validate_source_time(doc['updated_at'], now)
+    pools = doc.get('pools')
+    if not isinstance(pools, list) or len(pools) > 100:
+        raise SyncFailure('source_invalid', 'cfhub: invalid pool list')
+
+    pool_lines = {'national': 'default_view', 'chinanet': 'Dianxin',
+                  'unicom': 'Liantong', 'cmcc': 'Yidong'}
+    selected = {}
+    for pool in pools:
+        if not isinstance(pool, dict):
+            raise SyncFailure('source_invalid', 'cfhub: invalid pool entry')
+        isp, family = pool.get('isp'), pool.get('family')
+        if isp not in pool_lines or type(family) is not int or family != 4:
+            continue
+        if isp in selected:
+            raise SyncFailure('source_invalid', f'cfhub: duplicate {isp} IPv4 pool')
+        if pool.get('published') is not True:
+            raise SyncFailure('source_invalid', f'cfhub: {isp} IPv4 pool is not published')
+        values = pool.get('ips')
+        if not isinstance(values, list):
+            raise SyncFailure('source_invalid', f'cfhub: {isp} IPv4 pool has invalid addresses')
+        addresses = []
+        for item in values:
+            if not isinstance(item, dict) or not isinstance(item.get('ip'), str):
+                raise SyncFailure('source_invalid', f'cfhub: {isp} IPv4 pool has invalid address')
+            addresses.append(item['ip'])
+        selected[isp] = _validate_addresses(addresses, networks, isp)
+
+    missing = [isp for isp in pool_lines if isp not in selected]
+    if missing:
+        raise SyncFailure('source_invalid', 'cfhub: missing published IPv4 pools')
+    return {pool_lines[isp]: selected[isp] for isp in pool_lines}
+
+
+def source_timestamp(doc):
+    if isinstance(doc, dict) and 'pools' in doc:
+        return doc['updated_at']
+    return doc['Cf']['update_time']
+
+
+def validate_source(doc, networks, now):
+    if isinstance(doc, dict) and 'pools' in doc:
+        return _validate_cfhub_source(doc, networks, now)
+    return _validate_legacy_source(doc, networks, now)
+
+
 def target_host(value):
+    if not isinstance(value, str) or len(value) > 254:
+        raise SyncFailure('config', 'DNS_HOST must be a fully qualified hostname or a single-label wildcard hostname')
     name = value.lower().rstrip('.')
     labels = name.split('.')
-    if len(labels) < 2 or len(name) > 253 or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', s) for s in labels):
-        raise SyncFailure('config', 'DNS_HOST must be a fully qualified hostname')
+    label = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+    wildcard = labels[0] == '*'
+    valid = (wildcard and len(labels) >= 3 and all(re.fullmatch(label, s) for s in labels[1:]))
+    valid = valid or (not wildcard and len(labels) >= 2 and all(re.fullmatch(label, s) for s in labels))
+    if len(name) > 253 or not valid:
+        raise SyncFailure('config', 'DNS_HOST must be a fully qualified hostname or a single-label wildcard hostname')
     return name + '.'
+
+
+def configured_hosts():
+    """Return the primary managed host and an optional exact CNAME anchor."""
+    primary = target_host(os.environ['DNS_HOST'])
+    alias_value = os.getenv('DNS_ALIAS_HOST', '').strip()
+    if primary.startswith('*.') and not alias_value:
+        raise SyncFailure('config', 'DNS_ALIAS_HOST is required for a wildcard DNS_HOST')
+    if not alias_value:
+        return [primary]
+    alias = target_host(alias_value)
+    if alias.startswith('*.'):
+        raise SyncFailure('config', 'DNS_ALIAS_HOST must be an exact hostname')
+    if alias == primary:
+        raise SyncFailure('config', 'DNS_ALIAS_HOST must differ from DNS_HOST')
+    if primary.startswith('*.') and alias != primary[2:]:
+        raise SyncFailure('config', 'DNS_ALIAS_HOST must be the wildcard apex hostname')
+    return [primary, alias]
 
 
 def managed_records(host, desired, current):
@@ -193,7 +365,9 @@ def managed_records(host, desired, current):
         line = row['line']
         if row['type'] != 'A' or line not in desired:
             continue
-        if line in lines or row['status'] != 'ACTIVE' or row.get('weight') == 0 or row.get('alias_target') or row.get('health_check_id'):
+        if (line in lines or row['status'] != 'ACTIVE' or
+                (row.get('weight') is not None and row.get('weight') != 1) or
+                row.get('alias_target') or row.get('health_check_id')):
             raise SyncFailure('records', f'{line}: multiple, inactive or special records require review')
         lines[line] = row
     return lines
@@ -270,15 +444,27 @@ def logged_changes(plan):
              'ttl': item['ttl']} for item in plan]
 
 
-def sync(backend, host, ttl, desired, mode, journal=None, progress=None, logger=None):
+def inspect(backend, host, ttl, desired, mode, progress=None):
+    """Read and validate one host before any host is allowed to write."""
     progress = progress or (lambda *args: None)
     progress('cloud_read')
     current = backend.read()
     progress('record_validation')
     plan = changes(host, ttl, desired, current)
+    if mode not in {'plan', 'bootstrap'} and any(item['id'] is None for item in plan):
+        raise SyncFailure('records', 'Missing record sets: run plan, then bootstrap once')
+    return current, plan
+
+
+def sync(backend, host, ttl, desired, mode, journal=None, progress=None, logger=None, initial=None):
+    progress = progress or (lambda *args: None)
+    if initial is None:
+        current, plan = inspect(backend, host, ttl, desired, mode, progress)
+    else:
+        current, plan = initial
     if logger and plan:
         logger.event('INFO', 'dns_change_planned', changes=logged_changes(plan),
-                     lines=[item['line'] for item in plan])
+                     lines=[item['line'] for item in plan], host=host)
     if mode == 'plan':
         return plan
     if not plan:
@@ -295,7 +481,7 @@ def sync(backend, host, ttl, desired, mode, journal=None, progress=None, logger=
         progress('snapshot_before', [item['line'] for item in plan])
         journal.save_before(current)
         if logger:
-            logger.event('DEBUG', 'snapshot_saved', snapshot_file=journal.attempt)
+            logger.event('DEBUG', 'snapshot_saved', snapshot_file=journal.attempt, host=host)
     existing = [item for item in plan if item['id'] is not None]
     if existing:
         progress('cloud_recheck', [item['line'] for item in existing])
@@ -324,9 +510,11 @@ def sync(backend, host, ttl, desired, mode, journal=None, progress=None, logger=
 
 
 class SnapshotJournal:
-    def __init__(self, directory_fd, zone, host):
+    def __init__(self, directory_fd, zone, host, namespace=None):
         self.directory_fd = directory_fd
         self.zone, self.host = zone, host
+        self.namespace = namespace
+        self.last_name = 'last-before.json' if namespace is None else f'last-before-{namespace}.json'
         self.payload = None
         self.attempt = None
 
@@ -334,7 +522,8 @@ class SnapshotJournal:
         snapshots = []
         with os.scandir(self.directory_fd) as entries:
             for entry in entries:
-                if entry.name != 'last-before.json' and not (
+                is_last = re.fullmatch(r'last-before(?:-[0-9a-f]{16})?\.json', entry.name)
+                if not is_last and not (
                         entry.name.startswith(('before-', 'confirmed-before-', '.confirmed-'))
                         and entry.name.endswith('.json')):
                     continue
@@ -347,7 +536,7 @@ class SnapshotJournal:
     def _prune_confirmed(self, preserve=None):
         # Only names produced after successful readback are eligible for deletion.
         confirmed = [item for item in self._snapshots()
-                     if re.fullmatch(r'confirmed-before-[0-9]+-[0-9a-f]{32}\.json', item[0])]
+                     if re.fullmatch(r'confirmed-before-(?:[0-9a-f]{16}-)?[0-9]+-[0-9a-f]{32}\.json', item[0])]
         confirmed.sort(key=lambda item: (item[0] == preserve, item[1].st_mtime_ns, item[0]), reverse=True)
         for name, _ in confirmed[SNAPSHOT_KEEP:]:
             os.unlink(name, dir_fd=self.directory_fd)
@@ -355,6 +544,8 @@ class SnapshotJournal:
             os.fsync(self.directory_fd)
 
     def _write_new(self, prefix, payload):
+        if self.namespace is not None:
+            prefix = f'{prefix}-{self.namespace}'
         name = f'{prefix}-{time.time_ns()}-{secrets.token_hex(16)}.json'
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
         fd = os.open(name, flags, 0o600, dir_fd=self.directory_fd)
@@ -365,9 +556,12 @@ class SnapshotJournal:
         os.fsync(self.directory_fd)
         return name
 
+    def _payload(self, current):
+        return json.dumps({'zone': self.zone, 'host': self.host, 'saved_at': time.time(),
+                           'records': current}, indent=2)
+
     def _prepare(self, current):
-        payload = json.dumps({'zone': self.zone, 'host': self.host, 'saved_at': time.time(),
-                              'records': current}, indent=2)
+        payload = self._payload(current)
         self._prune_confirmed()
         snapshots = self._snapshots()
         # Reserve both the attempt and the temporary last-before replacement.
@@ -375,6 +569,22 @@ class SnapshotJournal:
                 sum(info.st_size for _, info in snapshots) + 2 * len(payload.encode('utf-8')) > SNAPSHOT_MAX_BYTES):
             raise ValueError('Recovery snapshot limit reached; archive old unresolved snapshots before retrying')
         return payload
+
+    def check_capacity(self, payloads):
+        """Reserve a conservative two-file budget for each future write.
+
+        A multi-host run performs all checks before writing, but each host's
+        individual health check cannot see snapshots that later hosts will
+        create.  Counting both the preimage and confirmed history per planned
+        host prevents the second host from discovering a shared quota only
+        after the first host has already changed DNS.
+        """
+        snapshots = self._snapshots()
+        extra_files = 2 * len(payloads)
+        extra_bytes = 2 * sum(len(payload.encode('utf-8')) for payload in payloads)
+        if (len(snapshots) + extra_files > SNAPSHOT_MAX_FILES or
+                sum(info.st_size for _, info in snapshots) + extra_bytes > SNAPSHOT_MAX_BYTES):
+            raise ValueError('Recovery snapshot limit reached; archive old unresolved snapshots before retrying')
 
     def check_health(self, current):
         # A no-op is healthy only if recovery storage is usable too. This temporary
@@ -394,7 +604,7 @@ class SnapshotJournal:
             raise RuntimeError('No prepared recovery snapshot')
         name = self._write_new('.confirmed', self.payload)
         try:
-            os.replace(name, 'last-before.json', src_dir_fd=self.directory_fd, dst_dir_fd=self.directory_fd)
+            os.replace(name, self.last_name, src_dir_fd=self.directory_fd, dst_dir_fd=self.directory_fd)
             os.fsync(self.directory_fd)
         finally:
             try:
@@ -441,17 +651,25 @@ def main():
     trace = RunTrace(reporter, logger)
     started = time.monotonic()
     logger.event('INFO', 'sync_started')
-    reporter.start()
     try:
         _execute(mode, trace)
     except (Exception, DeadlineExceeded) as exc:
         category = categorize_failure(exc, trace)
+        if trace.host:
+            trace._notify_host()
+        else:
+            # Preserve the real early failure stage in the durable run too.
+            # Reporter is best effort and remains disabled for read-only modes.
+            reporter.phase(trace.stage, trace.lines)
         reporter.failure(category)
-        logger.event('ERROR', 'sync_failed', result='failed', category=category,
-                     stage=trace.stage, lines=trace.lines,
-                     duration_ms=max(0, int((time.monotonic() - started) * 1000)),
-                     write_started=trace.write_started, dns_verified=trace.dns_verified,
-                     **trace.source_fields, **safe_error_fields(exc))
+        failure_fields = {'result': 'failed', 'category': category, 'stage': trace.stage,
+                          'lines': trace.lines,
+                          'duration_ms': max(0, int((time.monotonic() - started) * 1000)),
+                          'write_started': trace.write_started, 'dns_verified': trace.dns_verified,
+                          **trace.source_fields, **safe_error_fields(exc)}
+        if trace.host:
+            failure_fields['host'] = trace.host
+        logger.event('ERROR', 'sync_failed', **failure_fields)
         # Leave the original exception type intact for callers and tests, while
         # supplying the CLI a safe category rather than exposing SDK responses.
         try:
@@ -460,55 +678,120 @@ def main():
             pass
         raise
     else:
-        reporter.success(checked=trace.checked)
+        if not trace.host_plans:
+            reporter.success(checked=trace.checked)
         result = ('validated' if mode == 'feed' else 'preview' if mode == 'plan'
                   else 'updated' if trace.plan else 'no_change')
-        logger.event('INFO', 'sync_finished', result=result,
-                     duration_ms=max(0, int((time.monotonic() - started) * 1000)),
-                     changes=logged_changes(trace.plan), lines=trace.lines,
-                     write_started=trace.write_started, dns_verified=trace.dns_verified,
-                     **trace.source_fields)
+        fields = {'result': result,
+                  'duration_ms': max(0, int((time.monotonic() - started) * 1000)),
+                  'changes': logged_changes(trace.plan), 'lines': trace.lines,
+                  'write_started': trace.write_started, 'dns_verified': trace.dns_verified,
+                  **trace.source_fields}
+        if trace.host:
+            fields['host'] = trace.host
+        if len(trace.host_plans) > 1:
+            fields['hosts'] = [host for host, _ in trace.host_plans]
+            fields['host_changes'] = [{'host': host, 'changes': logged_changes(items)}
+                                      for host, items in trace.host_plans]
+            fields.pop('changes', None)
+        logger.event('INFO', 'sync_finished', **fields)
 
 
 def _execute(mode, trace):
-    trace.phase('source_fetch')
+    # Apply/bootstrap defer durable Reporter state until a managed host enters
+    # its actual execution path.  This prevents a preflight failure on the
+    # second host from leaving an earlier host's implicit run as ``running``.
+    record = mode not in {'apply', 'bootstrap'}
+    trace.phase('source_fetch', record=record)
     raw = fetch(SOURCE)
-    trace.phase('source_parse')
+    trace.phase('source_parse', record=record)
     doc = json.loads(raw)
-    trace.phase('ranges_fetch')
+    trace.phase('ranges_fetch', record=record)
     raw_ranges = fetch(RANGES)
-    trace.phase('ranges_parse')
+    trace.phase('ranges_parse', record=record)
     networks = [IPv4Network(v) for v in raw_ranges.splitlines() if v.strip()]
-    trace.phase('source_validate')
+    trace.phase('source_validate', record=record)
     desired = validate_source(doc, networks, time.time())
-    trace.source_fields = {'source_time': doc['Cf']['update_time'],
-                           'source_age_seconds': int(time.time() - doc['Cf']['update_time']),
+    stamp = source_timestamp(doc)
+    trace.source_fields = {'source_time': stamp,
+                           'source_age_seconds': int(time.time() - stamp),
                            'address_counts': {line: len(values) for line, values in desired.items()}}
-    trace.phase('source_valid')
+    trace.phase('source_valid', record=record)
     trace.logger.event('DEBUG', 'source_validated', **trace.source_fields)
     if mode == 'feed':
-        print(json.dumps({'updated': doc['Cf']['update_time'], 'lines': desired}, indent=2))
+        print(json.dumps({'updated': stamp, 'lines': desired}, indent=2))
         return
-    trace.phase('config')
-    host = target_host(os.environ['DNS_HOST'])
+    trace.phase('config', record=record)
+    hosts = configured_hosts()
     zone = os.environ['DNS_ZONE_ID']
     ttl = int(os.getenv('DNS_TTL', '300'))
     if not re.fullmatch('[0-9a-fA-F]{32}', zone) or not 1 <= ttl <= 2147483647:
         raise SyncFailure('config', 'Invalid zone ID or TTL')
-    trace.phase('cloud_client')
-    backend = Huawei(zone, host)
-    backend.progress = trace.phase
-    trace.phase('configured')
+    backends = []
+    for host in hosts:
+        # Bind SDK construction failures to the hostname whose client failed.
+        trace.begin_host(host, notify=False)
+        trace.phase('cloud_client', record=record)
+        backends.append(Huawei(zone, host))
+    for backend in backends:
+        backend.progress = trace.phase
+    trace.phase('configured', record=record)
+    host_plans = []
     if mode == 'plan':
-        plan = sync(backend, host, ttl, desired, mode, progress=trace.phase, logger=trace.logger)
+        for host, backend in zip(hosts, backends):
+            trace.begin_host(host)
+            items = sync(backend, host, ttl, desired, mode,
+                         progress=trace.phase, logger=trace.logger)
+            host_plans.append((host, items))
+            trace.end_host(items, mode)
     else:
-        trace.phase('lock')
+        trace.phase('lock', record=False)
         with locked_state() as directory_fd:
-            journal = SnapshotJournal(directory_fd, zone, host)
-            plan = sync(backend, host, ttl, desired, mode, journal, progress=trace.phase,
-                        logger=trace.logger)
+            prepared = []
+            # Complete all reads, record validation and snapshot capacity checks
+            # before the first host is allowed to write.  This prevents a known
+            # second-host configuration/storage failure from leaving a partial
+            # two-host update.
+            for host, backend in zip(hosts, backends):
+                trace.begin_host(host, notify=False)
+                namespace = None if len(hosts) == 1 else hashlib.sha256(host.encode()).hexdigest()[:16]
+                journal = SnapshotJournal(directory_fd, zone, host, namespace)
+                initial = inspect(
+                    backend, host, ttl, desired, mode,
+                    progress=lambda stage, lines=(): trace.phase(stage, lines, record=False))
+                # Check recovery storage even when this host is already in
+                # the desired state.  The normal no-change path performs the
+                # same health check, and deferring it would let an earlier
+                # host write before a later host's unusable snapshot store is
+                # detected.
+                trace.phase('snapshot_check', record=False)
+                capacity_payload = journal._prepare(initial[0])
+                prepared.append((host, backend, journal, initial, capacity_payload))
+            planned_payloads = [payload for _, _, _, initial, payload in prepared if initial[1]]
+            if prepared:
+                trace.phase('snapshot_check', record=False)
+                prepared[0][2].check_capacity(planned_payloads)
+            for host, backend, journal, initial, _ in prepared:
+                trace.begin_host(host, notify=False)
+                trace.phase('snapshot_check', record=False)
+                journal.check_health(initial[0])
+                trace.phase('snapshot_ready', record=False)
+            for host, backend, journal, initial, _ in prepared:
+                trace.begin_host(host)
+                items = sync(backend, host, ttl, desired, mode, journal,
+                             progress=trace.phase, logger=trace.logger, initial=initial)
+                host_plans.append((host, items))
+                trace.end_host(items, mode)
+    plan = [item for _, items in host_plans for item in items]
     trace.plan = plan
-    print(json.dumps({'mode': mode, 'host': host, 'changes': plan}, indent=2))
+    trace.host_plans = host_plans
+    if len(host_plans) == 1:
+        host, items = host_plans[0]
+        output = {'mode': mode, 'host': host, 'changes': items}
+    else:
+        output = {'mode': mode, 'hosts': [host for host, _ in host_plans],
+                  'changes': [{'host': host, 'changes': items} for host, items in host_plans]}
+    print(json.dumps(output, indent=2))
 
 
 if __name__ == '__main__':

@@ -39,6 +39,34 @@ class AlertTests(unittest.TestCase):
     def incident(self, category):
         return self.state()['incidents']['edge.example.com|' + category]
 
+    def test_wildcard_host_is_preserved_in_alert_state(self):
+        with patch.dict(os.environ, {'DNS_HOST': '*.cf.ff.cd'}):
+            reporter = alerts.Reporter('apply')
+            self.assertTrue(reporter.start())
+            self.assertTrue(reporter.failure('network'))
+        state = self.state()
+        self.assertIn('*.cf.ff.cd', state['hosts'])
+
+    def test_switching_host_starts_a_new_notification_identity(self):
+        reporter = alerts.Reporter('apply')
+        self.assertTrue(reporter.start())
+        first_run = reporter.run_id
+        self.assertTrue(reporter.set_host('cf.ff.cd.'))
+        self.assertNotEqual(reporter.run_id, first_run)
+        self.assertTrue(reporter.start())
+        state = self.state()
+        self.assertIn('edge.example.com', state['hosts'])
+        self.assertIn('cf.ff.cd', state['hosts'])
+        self.assertIn(reporter.run_id, state['runs'])
+        self.assertEqual(state['runs'][reporter.run_id]['host'], 'cf.ff.cd')
+
+    def test_switching_to_same_host_does_not_reset_run(self):
+        reporter = alerts.Reporter('apply')
+        self.assertTrue(reporter.start())
+        first_run = reporter.run_id
+        self.assertFalse(reporter.set_host('edge.example.com.'))
+        self.assertEqual(reporter.run_id, first_run)
+
     def run_failure(self, category='network', phase=None):
         reporter = alerts.Reporter('apply')
         self.assertTrue(reporter.start())

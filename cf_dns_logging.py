@@ -75,8 +75,11 @@ def _host(value):
         return None
     value = value.lower().rstrip('.')
     labels = value.split('.')
-    if len(value) <= 253 and len(labels) >= 2 and all(
-            re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', part) for part in labels):
+    label = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+    wildcard = labels[0] == '*'
+    valid = (wildcard and len(labels) >= 3 and all(re.fullmatch(label, part) for part in labels[1:]))
+    valid = valid or (not wildcard and len(labels) >= 2 and all(re.fullmatch(label, part) for part in labels))
+    if len(value) <= 253 and valid:
         return value
     return None
 
@@ -192,6 +195,11 @@ def _fields(values):
     value = _host(values.get('host'))
     if value:
         result['host'] = value
+    value = values.get('hosts')
+    if isinstance(value, (list, tuple)) and 1 <= len(value) <= 8:
+        hosts = [_host(host) for host in value]
+        if all(host is not None for host in hosts):
+            result['hosts'] = sorted(set(hosts))
     value = values.get('error_type')
     if isinstance(value, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,80}', value):
         result['error_type'] = value
@@ -199,8 +207,10 @@ def _fields(values):
     if value:
         result['error_location'] = value
     value = values.get('snapshot_file')
-    if isinstance(value, str) and (value == 'last-before.json' or re.fullmatch(
-            r'(?:before-|confirmed-before-|\.confirmed-)[0-9]+-[0-9a-f]{32}\.json', value)):
+    if isinstance(value, str) and (value in {'last-before.json'} or re.fullmatch(
+            r'last-before-[0-9a-f]{16}\.json|'
+            r'(?:before-|confirmed-before-|\.confirmed-)(?:[0-9a-f]{16}-)?'
+            r'[0-9]+-[0-9a-f]{32}\.json', value)):
         result['snapshot_file'] = value
     value = values.get('address_counts')
     if isinstance(value, dict):
@@ -213,6 +223,22 @@ def _fields(values):
     value = _changes(values.get('changes'))
     if value is not None:
         result['changes'] = value
+    value = values.get('host_changes')
+    if isinstance(value, (list, tuple)) and 1 <= len(value) <= 8:
+        host_changes = []
+        valid = True
+        for row in value:
+            if not isinstance(row, dict):
+                valid = False
+                break
+            host = _host(row.get('host'))
+            changes = _changes(row.get('changes'))
+            if host is None or changes is None:
+                valid = False
+                break
+            host_changes.append({'host': host, 'changes': changes})
+        if valid:
+            result['host_changes'] = host_changes
     return result
 
 

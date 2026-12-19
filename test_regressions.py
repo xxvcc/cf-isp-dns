@@ -388,6 +388,17 @@ class RecoveryRegressionTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=3)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_namespaced_last_snapshots_count_toward_shared_quota(self):
+        (self.state / 'last-before-0123456789abcdef.json').write_text('{}')
+        (self.state / 'last-before-fedcba9876543210.json').write_text('{}')
+        fd = os.open(self.state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            journal = app.SnapshotJournal(fd, ZONE, HOST, '0123456789abcdef')
+            self.assertEqual({name for name, _ in journal._snapshots()}, {
+                'last-before-0123456789abcdef.json', 'last-before-fedcba9876543210.json'})
+        finally:
+            os.close(fd)
+
 
 class BootstrapRaceTests(unittest.TestCase):
     def test_created_elsewhere_since_plan_is_rejected_before_create(self):
@@ -450,20 +461,36 @@ class BootstrapRaceTests(unittest.TestCase):
 
 
 class NetworkRegressionTests(unittest.TestCase):
+    def test_source_parsing_failures_are_not_reported_as_network(self):
+        trace = app.RunTrace(Mock())
+        trace.phase('source_parse')
+        self.assertEqual(app.categorize_failure(json.JSONDecodeError('bad', '{', 1), trace),
+                         'source_invalid')
+        trace.phase('ranges_parse')
+        self.assertEqual(app.categorize_failure(ValueError('bad range'), trace),
+                         'source_invalid')
+
     def test_redirects_cannot_downgrade_https(self):
         handler = app.HTTPSOnlyRedirectHandler()
         request = Request('https://example.com/list.json')
-        for url in ['http://example.com/list.json', 'ftp://example.com/list.json']:
+        for url in ['http://example.com/list.json', 'ftp://example.com/list.json',
+                    'https://other.example.com/list.json', 'https://example.com:444/list.json']:
             with self.subTest(url=url), self.assertRaises((HTTPError, ValueError)):
                 handler.redirect_request(request, None, 302, 'redirect', {}, url)
         redirected = handler.redirect_request(request, None, 302, 'redirect', {},
-                                              'https://other.example.com/list.json')
-        self.assertEqual(redirected.full_url, 'https://other.example.com/list.json')
+                                              'https://example.com/list.json?next=1')
+        self.assertEqual(redirected.full_url, 'https://example.com/list.json?next=1')
 
     def test_fetch_rejects_plain_http_before_network_access(self):
         with patch.object(app, 'build_opener') as opener:
             with self.assertRaises(ValueError):
                 app.fetch('http://example.com/list.json')
+        opener.assert_not_called()
+
+    def test_fetch_rejects_userinfo_before_network_access(self):
+        with patch.object(app, 'build_opener') as opener:
+            with self.assertRaises(ValueError):
+                app.fetch('https://user:secret@example.com/list.json')
         opener.assert_not_called()
 
     def test_fetch_enforces_size_limit(self):
@@ -480,14 +507,26 @@ class NetworkRegressionTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             app.fetch('https://example.com/list.json')
 
-    def test_fetch_rejects_unexpected_plain_http_final_response(self):
-        response = io.BytesIO(b'{}')
-        response.geturl = lambda: 'http://example.com/list.json'
+    def test_fetch_rejects_non_utf8_response_as_source_invalid(self):
+        response = io.BytesIO(b'\xff')
+        response.geturl = lambda: 'https://example.com/list.json'
         opener = Mock()
         opener.open.return_value = response
-        with patch.object(app, 'build_opener', return_value=opener):
-            with self.assertRaises(ValueError):
-                app.fetch('https://example.com/list.json')
+        with patch.object(app, 'build_opener', return_value=opener), \
+                self.assertRaises(app.SyncFailure) as caught:
+            app.fetch('https://example.com/list.json')
+        self.assertEqual(caught.exception.category, 'source_invalid')
+
+    def test_fetch_rejects_unexpected_plain_http_final_response(self):
+        for final_url in ('http://example.com/list.json', 'https://other.example.com/list.json'):
+            with self.subTest(final_url=final_url):
+                response = io.BytesIO(b'{}')
+                response.geturl = lambda final_url=final_url: final_url
+                opener = Mock()
+                opener.open.return_value = response
+                with patch.object(app, 'build_opener', return_value=opener):
+                    with self.assertRaises(ValueError):
+                        app.fetch('https://example.com/list.json')
 
     def test_deadline_interrupts_and_restores_previous_alarm(self):
         code = (

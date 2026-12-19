@@ -191,6 +191,7 @@ class MainAlertIntegrationTests(unittest.TestCase):
         error = TimeoutError('FAKE_PRIVATE_PROVIDER_DETAILS')
         with self.assertRaises(TimeoutError):
             self.run_main('apply', Mock(), reporter, error)
+        reporter.phase.assert_called_once_with('source_fetch', [])
         reporter.failure.assert_called_once_with('network')
         reporter.success.assert_not_called()
 

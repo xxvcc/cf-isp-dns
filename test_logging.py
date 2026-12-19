@@ -120,6 +120,36 @@ class LoggingTests(unittest.TestCase):
         self.assertEqual(record['host'], 'previous.example.com')
         self.assertEqual(record['source_run_id'], 'c' * 32)
 
+    def test_wildcard_host_is_safe_in_logs(self):
+        with patch.dict(os.environ, {'DNS_HOST': '*.cf.ff.cd'}):
+            logger = logs.AppLogger('sync', 'plan', 'f' * 32)
+            result, text = self.emit(logger, result='preview')
+        self.assertTrue(result)
+        self.assertEqual(json.loads(text)['host'], '*.cf.ff.cd')
+
+    def test_namespaced_snapshot_file_is_safe_in_logs(self):
+        snapshot = 'before-a05fe586728750ad-1797658943852389886-eb2b19f3bbc1bc3554d6067d49bb4ced.json'
+        result, text = self.emit(snapshot_file=snapshot)
+        self.assertTrue(result)
+        self.assertEqual(json.loads(text)['snapshot_file'], snapshot)
+
+    def test_multiple_hosts_are_safely_represented_in_logs(self):
+        result, text = self.emit(hosts=['cf.ff.cd.', '*.cf.ff.cd.'])
+        self.assertTrue(result)
+        self.assertEqual(json.loads(text)['hosts'], ['*.cf.ff.cd', 'cf.ff.cd'])
+
+    def test_host_changes_are_safely_represented_in_logs(self):
+        result, text = self.emit(host_changes=[
+            {'host': '*.cf.ff.cd.', 'changes': []},
+            {'host': 'cf.ff.cd.', 'changes': [
+                {'line': 'Dianxin', 'before': ['104.16.1.1'],
+                 'after': ['104.16.1.2'], 'ttl': 300}]},
+        ])
+        self.assertTrue(result)
+        record = json.loads(text)
+        self.assertEqual(record['host_changes'][0]['host'], '*.cf.ff.cd')
+        self.assertEqual(record['host_changes'][1]['changes'][0]['line'], 'Dianxin')
+
     def test_level_filter_and_manual_stderr_only_do_not_create_files(self):
         result, text = self.emit(level='DEBUG', event='sync_stage', stage='source_fetch')
         self.assertFalse(result)

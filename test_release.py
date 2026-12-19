@@ -29,6 +29,11 @@ class ReleaseTests(unittest.TestCase):
         (self.repo / '.env.example').write_text(
             'HUAWEICLOUD_ACCESS_KEY=\nHUAWEICLOUD_SECRET_KEY=\n'
             'TG_ENABLED=false\nTG_BOT_TOKEN=\nTG_CHAT_ID=\nTG_MESSAGE_THREAD_ID=\n')
+        for name in release.REQUIRED_FILES - {
+                '.env.example', '.gitignore', 'VERSION'}:
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('release fixture\n')
         self.commit()
         self.git('tag', 'v0.2.0')
 
@@ -86,7 +91,7 @@ class ReleaseTests(unittest.TestCase):
         source = Path(__file__).resolve().parent
         for name in ['.gitignore', '.gitattributes']:
             (self.repo / name).write_bytes((source / name).read_bytes())
-        (self.repo / 'deploy').mkdir()
+        (self.repo / 'deploy').mkdir(exist_ok=True)
         (self.repo / 'deploy' / 'cf-isp-dns.logrotate').write_bytes(
             (source / 'deploy' / 'cf-isp-dns.logrotate').read_bytes())
         self.commit()
@@ -135,6 +140,23 @@ class ReleaseTests(unittest.TestCase):
         with zipfile.ZipFile(paths[0]) as archive:
             self.assertFalse(any('private runtime event' in archive.read(name).decode()
                                  for name in archive.namelist()))
+
+    def test_export_ignore_cannot_remove_required_runtime_file(self):
+        (self.repo / '.gitattributes').write_text('cf_isp_dns.py export-ignore\n')
+        self.commit()
+        self.git('tag', '-f', 'v0.2.0')
+        with self.assertRaisesRegex(ValueError, 'missing required files.*cf_isp_dns.py'):
+            build_release(self.repo, self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_windows_separator_path_is_rejected(self):
+        path = self.repo / '..\\..\\outside.txt'
+        path.write_text('must not be packaged')
+        self.commit()
+        self.git('tag', '-f', 'v0.2.0')
+        with self.assertRaises(ValueError):
+            build_release(self.repo, self.output)
+        self.assertFalse(self.output.exists())
 
     def test_stale_or_missing_tag_is_rejected(self):
         (self.repo / 'program.py').write_text('print("fixed")\n')

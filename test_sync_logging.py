@@ -179,6 +179,132 @@ class SyncLoggingTests(unittest.TestCase):
         self.assertTrue(any(event.get('event') == 'sync_finished' and
                             event.get('result') == 'updated' for event in stderr_events))
 
+    def test_dual_host_run_keeps_host_specific_logs_and_alert_runs(self):
+        from contextlib import ExitStack
+
+        first = self.backend
+        first.host = '*.cf.ff.cd.'
+        first.rows = [dict(row, name='*.cf.ff.cd.') for row in rows()]
+        second = object.__new__(app.Huawei)
+        second.dns, second.host, second.zone = sdk, 'cf.ff.cd.', '0' * 32
+        second.rows = [dict(row, name='cf.ff.cd.') for row in rows()]
+        second.read = lambda: deepcopy(second.rows)
+        second.client = Mock()
+
+        def update(backend, request):
+            for change in request.body.recordsets:
+                row = next(row for row in backend.rows if row['id'] == change.id)
+                row.update(records=list(change.records), ttl=change.ttl)
+
+        first.client.batch_update_record_set_with_line.side_effect = lambda request: update(first, request)
+        second.client.batch_update_record_set_with_line.side_effect = lambda request: update(second, request)
+        doc = {'Cf': {'update_time': int(time.time()),
+                      'result': {line: ['104.16.1.2'] for line in app.LINES}}}
+        env = dict(self.env, DNS_HOST='*.cf.ff.cd', DNS_ALIAS_HOST='cf.ff.cd', LOG_LEVEL='DEBUG')
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, env, clear=True))
+            stack.enter_context(patch.object(sys, 'argv', ['cf_isp_dns.py', 'apply']))
+            stack.enter_context(patch.object(app, 'fetch', side_effect=[
+                json.dumps(doc), '104.16.0.0/13\n']))
+            stack.enter_context(patch.object(app, 'Huawei', side_effect=[first, second]))
+            stack.enter_context(redirect_stdout(self.out))
+            stack.enter_context(redirect_stderr(self.err))
+            app.main()
+
+        output = json.loads(self.out.getvalue())
+        self.assertEqual(output['hosts'], ['*.cf.ff.cd.', 'cf.ff.cd.'])
+        events = self.events()
+        finished = next(event for event in events if event['event'] == 'sync_finished')
+        self.assertEqual(finished['hosts'], ['*.cf.ff.cd', 'cf.ff.cd'])
+        self.assertNotIn('changes', finished)
+        self.assertEqual({row['host'] for row in finished['host_changes']},
+                         {'*.cf.ff.cd', 'cf.ff.cd'})
+        host_finished = [event for event in events if event['event'] == 'sync_host_finished']
+        self.assertEqual({event['host'] for event in host_finished}, {'*.cf.ff.cd', 'cf.ff.cd'})
+        snapshots = [event for event in events if event['event'] == 'snapshot_saved']
+        self.assertEqual({event['host'] for event in snapshots}, {'*.cf.ff.cd', 'cf.ff.cd'})
+        state = json.loads((Path(self.env['DNS_ALERT_STATE_DIR']) / 'alerts.json').read_text())
+        self.assertEqual({run['host'] for run in state['runs'].values()},
+                         {'*.cf.ff.cd', 'cf.ff.cd'})
+
+    def test_second_host_failure_is_reported_with_the_alias_identity(self):
+        from contextlib import ExitStack
+
+        first = self.backend
+        first.host = '*.cf.ff.cd.'
+        first.rows = [dict(row, name='*.cf.ff.cd.') for row in rows()]
+        second = object.__new__(app.Huawei)
+        second.dns, second.host, second.zone = sdk, 'cf.ff.cd.', '0' * 32
+        second.rows = [dict(row, name='cf.ff.cd.') for row in rows()]
+        second.read = lambda: deepcopy(second.rows)
+        second.client = Mock()
+
+        def update_first(request):
+            for change in request.body.recordsets:
+                row = next(row for row in first.rows if row['id'] == change.id)
+                row.update(records=list(change.records), ttl=change.ttl)
+
+        first.client.batch_update_record_set_with_line.side_effect = update_first
+        second.client.batch_update_record_set_with_line.side_effect = TimeoutError('private provider detail')
+        doc = {'Cf': {'update_time': int(time.time()),
+                      'result': {line: ['104.16.1.2'] for line in app.LINES}}}
+        env = dict(self.env, DNS_HOST='*.cf.ff.cd', DNS_ALIAS_HOST='cf.ff.cd')
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, env, clear=True))
+            stack.enter_context(patch.object(sys, 'argv', ['cf_isp_dns.py', 'apply']))
+            stack.enter_context(patch.object(app, 'fetch', side_effect=[
+                json.dumps(doc), '104.16.0.0/13\n']))
+            stack.enter_context(patch.object(app, 'Huawei', side_effect=[first, second]))
+            stack.enter_context(redirect_stdout(self.out))
+            stack.enter_context(redirect_stderr(self.err))
+            with self.assertRaises(TimeoutError):
+                app.main()
+
+        failed = [event for event in self.events() if event['event'] == 'sync_failed'][-1]
+        self.assertEqual(failed['host'], 'cf.ff.cd')
+        self.assertTrue(failed['write_started'])
+        self.assertFalse(failed['dns_verified'])
+        state = json.loads((Path(self.env['DNS_ALERT_STATE_DIR']) / 'alerts.json').read_text())
+        self.assertIn('cf.ff.cd|write_uncertain', state['incidents'])
+
+    def test_preflight_failure_does_not_leave_an_earlier_host_running(self):
+        """All host reads and snapshot checks happen before any Reporter run starts."""
+        from contextlib import ExitStack
+
+        first = object.__new__(app.Huawei)
+        first.dns, first.host, first.zone = sdk, '*.cf.ff.cd.', '0' * 32
+        first.rows = [dict(row, name='*.cf.ff.cd.') for row in rows()]
+        first.read = lambda: deepcopy(first.rows)
+        first.client = Mock()
+        second = object.__new__(app.Huawei)
+        second.dns, second.host, second.zone = sdk, 'cf.ff.cd.', '0' * 32
+        second.rows = []
+        second.read = lambda: deepcopy(second.rows)
+        second.client = Mock()
+        doc = {'Cf': {'update_time': int(time.time()),
+                      'result': {line: ['104.16.1.2'] for line in app.LINES}}}
+        env = dict(self.env, DNS_HOST='*.cf.ff.cd', DNS_ALIAS_HOST='cf.ff.cd')
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, env, clear=True))
+            stack.enter_context(patch.object(sys, 'argv', ['cf_isp_dns.py', 'apply']))
+            stack.enter_context(patch.object(app, 'fetch', side_effect=[
+                json.dumps(doc), '104.16.0.0/13\n']))
+            stack.enter_context(patch.object(app, 'Huawei', side_effect=[first, second]))
+            stack.enter_context(redirect_stdout(self.out))
+            stack.enter_context(redirect_stderr(self.err))
+            with self.assertRaises(app.SyncFailure):
+                app.main()
+
+        self.assertFalse(first.client.batch_update_record_set_with_line.called)
+        self.assertFalse(first.client.create_record_set_with_line.called)
+        state = json.loads((Path(env['DNS_ALERT_STATE_DIR']) / 'alerts.json').read_text())
+        runs = list(state['runs'].values())
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]['host'], 'cf.ff.cd')
+        self.assertEqual(runs[0]['status'], 'failed')
+        self.assertEqual(runs[0]['stage'], 'record_validation')
+        self.assertFalse(any(run['status'] == 'running' for run in runs))
+
 
 if __name__ == '__main__':
     unittest.main()

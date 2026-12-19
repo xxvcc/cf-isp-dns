@@ -156,9 +156,12 @@ def enabled(value):
 
 def safe_host(value):
     name = str(value).lower().rstrip('.')
-    if (len(name) <= 253 and len(name.split('.')) >= 2 and
-            all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
-                for label in name.split('.'))):
+    labels = name.split('.')
+    label = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+    wildcard = labels[0] == '*'
+    valid = (wildcard and len(labels) >= 3 and all(re.fullmatch(label, part) for part in labels[1:]))
+    valid = valid or (not wildcard and len(labels) >= 2 and all(re.fullmatch(label, part) for part in labels))
+    if len(name) <= 253 and valid:
         return name
     return '未配置有效域名'
 
@@ -427,6 +430,31 @@ class Reporter:
             self.enabled = self.config.enabled and mode in {'apply', 'bootstrap'}
         except Exception:
             warning('Notification configuration is invalid; DNS execution continues')
+
+    def set_host(self, host):
+        """Switch notification identity to another managed hostname.
+
+        A single synchronizer process can manage a wildcard entry and its
+        exact CNAME anchor.  Each hostname needs its own run and incident
+        identity so a failure on the second entry cannot inherit the first
+        entry's verified state.  The default host remains unchanged for the
+        existing single-host caller.
+        """
+        if self.config is None:
+            return False
+        normalized = safe_host(host)
+        if normalized == '未配置有效域名':
+            raise AlertError('Invalid notification hostname')
+        if normalized == self.config.host:
+            return False
+        self.config = replace(self.config, host=normalized)
+        self.run_id = secrets.token_hex(16)
+        self.logger = _new_logger(self.mode, self.run_id)
+        self._stage = 'startup'
+        self._lines = []
+        self._write_started = False
+        self._dns_verified = False
+        return True
 
     def _change(self, callback):
         if not self.enabled:

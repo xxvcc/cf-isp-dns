@@ -1,10 +1,10 @@
 # cf-isp-dns
 
-将公共 Cloudflare 优选 IPv4 列表同步到华为云 DNS，为**一个主机名**维护默认、电信、联通、移动四组 A 记录。适合在 Linux 服务器上通过 systemd 定时运行。
+将公共 Cloudflare 优选 IPv4 列表同步到华为云 DNS，为一个主机名维护默认、电信、联通、移动四组 A 记录，也可以额外同步一个精确 CNAME 目标。适合在 Linux 服务器上通过 systemd 定时运行。
 
-程序使用华为云官方 Python SDK，只在地址或 TTL 有变化时提交更新；写入前保存恢复快照，写入后回读确认。支持可选的 Telegram 重要故障与恢复通知。推荐将项目与运行程序统一放在 `/opt/cf-isp-dns`，只维护这里的一份 `.env`；迁移服务器时单独安全传输配置。
+程序使用华为云官方 Python SDK，只在地址或 TTL 有变化时提交更新；写入前保存恢复快照，写入后回读确认。支持可选的 Telegram 重要故障与恢复通知。`DNS_HOST` 可以是普通主机名，也可以是最左侧单层泛解析主机名，例如 `*.cf.ff.cd`。`DNS_ALIAS_HOST` 可以额外维护一个精确主机名，泛解析模式下必须填写 `DNS_HOST` 去掉 `*.` 后的 apex，例如 `cf.ff.cd`，供 CNAME 指向。推荐将项目与运行程序统一放在 `/opt/cf-isp-dns`，只维护这里的一份 `.env`；迁移服务器时单独安全传输配置。
 
-- 数据源：[enhanced-FaaS-in-China](https://github.com/xingpingcn/enhanced-FaaS-in-China) / [Cf.json 原始文件](https://raw.githubusercontent.com/xingpingcn/enhanced-FaaS-in-China/main/Cf.json)
+- 数据源：[cfhub 优选 IP](https://cfhub.1molchuan.top/) / [公开 JSON API](https://cfhub.1molchuan.top/api/v1/pools)
 - 地址校验：[Cloudflare 官方 IPv4 网段](https://www.cloudflare.com/ips/)
 - 运行环境：Linux、systemd、Python 3.11
 - 版本记录：[CHANGELOG.md](CHANGELOG.md)
@@ -12,6 +12,7 @@
 ## 目录
 
 - [工作方式与适用范围](#工作方式与适用范围)
+- [关于其他优选列表](#关于其他优选列表)
 - [准备域名与华为云配置](#准备域名与华为云配置)
 - [安装程序](#安装程序)
 - [填写配置文件](#填写配置文件)
@@ -28,7 +29,7 @@
 
 ```mermaid
 flowchart LR
-    A["公共 Cf.json 列表"] --> C["校验分组、时间和 IPv4"]
+    A["cfhub 投票与 ECH 实测池"] --> C["校验发布时间、分组和 IPv4"]
     B["Cloudflare 官方网段"] --> C
     C --> D["比较华为云现有记录"]
     D --> E["有差异：保存快照、同步、回读"]
@@ -43,9 +44,15 @@ flowchart LR
 | `liantong` | `Liantong`（联通） | A |
 | `yidong` | `Yidong`（移动） | A |
 
-每条线路可包含多个 IPv4 地址。程序不做本机测速，不管理 IPv6、域名注册、HTTPS 证书或 Cloudflare 回源配置；“优选”结果来自上游列表，实际业务效果需要自行测量。
+每条线路可包含多个 IPv4 地址。程序只读取 cfhub 已发布的全国、电信、联通、移动 IPv4 池，忽略 IPv6、教育网、国内云厂商和其他线路。任一必需线路暂未发布、过期或校验失败时，`feed`、`plan` 和写入模式都会拒绝本轮数据并保持现有 DNS，不会用不完整池继续更新。程序不做本机测速，不管理 IPv6、域名注册、HTTPS 证书或 Cloudflare 回源配置；“优选”结果来自 cfhub 的志愿者 ECH 实测与投票，实际业务效果需要自行测量。
 
-其他业务主机名可以通过 CNAME 指向该入口，例如 `www.example.net → cfip.example.com`，但业务域名仍需正确配置 Cloudflare 接入、证书和回源。被管理的 `cfip.example.com` 自身不能同时存在 CNAME。
+其他业务主机名可以通过 CNAME 指向该入口，例如 `www.example.net → cfip.example.com`，但业务域名仍需正确配置 Cloudflare 接入、证书和回源。泛解析只匹配下一层主机名，例如 `a.cf.ff.cd`；它不匹配 `cf.ff.cd` 本身。需要将 CNAME 指向 `cf.ff.cd` 时，可同时设置 `DNS_HOST=*.cf.ff.cd` 和 `DNS_ALIAS_HOST=cf.ff.cd`，程序会为两个主机名维护相同的四条线路 A 记录。被管理的主机名自身不能同时存在 CNAME。
+
+## 关于其他优选列表
+
+[BestCF](https://bestcf.pages.dev/) 是优选工具和多来源列表的导航页，不是本程序使用的统一数据 API。页面列出多个第三方 TXT、GitHub 文件和随机接口，它们的格式、更新时间和筛选规则各不相同，部分结果还包含普通代理地址、域名或不在 Cloudflare 官方网段内的 IPv4。
+
+当前程序不会直接读取这些链接。即使选择其中带三网标签的列表，也需要单独解析运营商标签、跳过头尾说明行、补充全国线路策略，并继续执行 Cloudflare 官方网段校验。不要只把 `SOURCE` 替换成 BestCF 页面或某个 TXT 链接。需要切换数据源时，应先增加对应格式的测试和拒绝异常数据的逻辑。
 
 ## 准备域名与华为云配置
 
@@ -197,7 +204,7 @@ cd /opt/cf-isp-dns
 
 源码和虚拟环境由 root 管理，目录应允许服务用户遍历，源码应允许读取；普通目录 `0755`、源码文件 `0644` 即可。不要把整个项目递归改为 `0600`。虚拟环境应使用系统 Python 创建，避免解释器指向 `/root` 中的 Python；服务的 `ProtectHome=yes` 会阻止访问这些路径。
 
-服务器需要通过 HTTPS 访问 GitHub 原始文件、Cloudflare 网段列表和华为云 API；启用通知后还需访问 `api.telegram.org`。程序没有需要对公网开放的监听端口。
+服务器需要通过 HTTPS 访问 cfhub JSON API、Cloudflare 网段列表和华为云 API；启用通知后还需访问 `api.telegram.org`。程序没有需要对公网开放的监听端口。
 
 ## 填写配置文件
 
@@ -215,6 +222,8 @@ test -f .env && test ! -L .env && chown root:root .env && chmod 600 .env
 
 ```dotenv
 DNS_HOST=cfip.example.com
+# Exact hostname used as a CNAME target when DNS_HOST is a wildcard, for example cf.ff.cd
+DNS_ALIAS_HOST=
 DNS_ZONE_ID=
 DNS_TTL=300
 HUAWEICLOUD_REGION=ap-southeast-3
@@ -225,7 +234,8 @@ HUAWEICLOUD_SECRET_KEY=
 
 | 配置项 | 如何填写 |
 | --- | --- |
-| `DNS_HOST` | 完整主机名，例如 `cfip.example.com`；不能只填 `cfip`，不加 `https://` 或路径 |
+| `DNS_HOST` | 完整主机名，例如 `cfip.example.com`，或最左侧单层泛解析 `*.cf.ff.cd`；不能只填 `cfip`，不加 `https://` 或路径 |
+| `DNS_ALIAS_HOST` | 可选的精确主机名，例如 `cf.ff.cd`；用于 CNAME 目标，不能填写泛解析。`DNS_HOST` 使用 `*.cf.ff.cd` 时必须填写 `cf.ff.cd` |
 | `DNS_ZONE_ID` | 该主机名所属公网区域的 ID，例如 `example.com.` 的 Zone ID |
 | `DNS_TTL` | DNS 缓存时间，单位秒；默认 `300`，合法范围 `1–2147483647` |
 | `HUAWEICLOUD_REGION` | 按账号站点填写上述固定区域 |
@@ -262,7 +272,7 @@ export DNS_STATE_DIR=/var/lib/cf-isp-dns
 
 `feed` 获取并校验公开列表，不使用华为凭证。`plan` 读取云端记录并打印预计变化，不修改 DNS；省略子命令时也默认执行 `plan`。
 
-确认输出中的主机名正确。首次尚无记录时，通常会看到四条待创建项，其 `id` 为 `null`；已有正确记录时应显示 `"changes": []`。
+确认输出中的主机名正确。首次尚无记录时，每个主机名通常会看到四条待创建项，其 `id` 为 `null`；已有正确记录时应显示空的 `changes`。`bootstrap` 和 `apply` 会先读取并校验全部配置的主机名，并检查需要使用的恢复快照空间，然后才开始第一个主机的写入。
 
 ### 2. 创建缺失线路或同步已有记录
 
@@ -273,7 +283,7 @@ export DNS_STATE_DIR=/var/lib/cf-isp-dns
 .venv/bin/python cf_isp_dns.py plan
 ```
 
-`bootstrap` 会先更新需要变更的已有记录，再创建缺失线路；它会写 DNS，且不是跨多个请求的事务。中途出错时，前面的操作可能已经成功。先检查日志和 `plan`，等待记录恢复 ACTIVE 后再决定是否重跑。
+`bootstrap` 会先更新需要变更的已有记录，再创建缺失线路；它会写 DNS，且不是跨多个请求或多个主机的事务。所有主机的预检通过后才进入写入阶段，但华为云 API 仍可能在某个请求或第二个主机失败，因此前面的操作可能已经成功。遇到错误时按 `sync.log` 中的 `host`、`write_started` 和 `dns_verified` 字段逐主机核对云端记录与恢复快照，等待记录恢复 ACTIVE 后再决定是否重跑。
 
 如果已经通过控制台建好四组记录，可以直接执行 `apply`；后续定时任务也只使用这个模式。
 
@@ -543,9 +553,9 @@ dig example.com NS
 
 | 文件 | 用途与保留方式 |
 | --- | --- |
-| `before-<时间>-<随机值>.json` | 每次写入前保存的旧状态；失败、未确认操作及旧版遗留快照不自动删除 |
+| `before-<时间>-<随机值>.json` 或带主机哈希的同类文件 | 每次写入前保存的旧状态；失败、未确认操作及旧版遗留快照不自动删除 |
 | `confirmed-before-*.json` | 已成功回读的操作历史，自动保留最近 100 份 |
-| `last-before.json` | 最近一次已确认成功操作之前的状态，作为近期恢复参考 |
+| `last-before.json` 或 `last-before-<主机哈希>.json` | 最近一次已确认成功操作之前的状态，作为近期恢复参考；多主机模式按主机命名空间分别保存 |
 | `sync.lock` | 本地进程锁，不是恢复文件 |
 
 快照总量限制为 1024 个文件、16 MiB，并预留本次写入和确认所需空间。达到限制时，会在修改云端之前退出。没有差异时不新增快照。
@@ -580,7 +590,7 @@ systemctl enable --now cf-isp-dns-alert.timer
 2. 按上一节停用同步与通知两个定时器，等待正在运行的服务及手动任务结束；旧版本尚无通知单元时只停止已有单元。
 3. 用已核对版本的源码更新同一个项目/安装目录；保留 `.git`、真实 `.env`、`logs` 链接和两个持久状态目录，不再维护第二份部署副本。依赖发生变化时，重新创建虚拟环境并按新锁文件安装。不要在旧虚拟环境中随意升级单个依赖。
 4. 如果从使用 `/etc/cf-isp-dns.env` 的旧版升级，把原配置安全迁入 `/opt/cf-isp-dns/.env`，核对权限及目标域名，不能用空白模板覆盖。
-5. 安装 `deploy/` 内全部 service/timer 单元及 logrotate 配置，按启用定时运行章节检查配置、建立 `logs` 链接并执行 `daemon-reload`。加载配置执行 `plan`，确认后手动启动同步服务，检查结果与应用日志，成功再启用同步定时器和系统 `logrotate.timer`。0.4.0 新增 `cf_dns_logging.py`，必须与所有现有模块一同安装，不能只替换 `cf_isp_dns.py`；已有 `.env` 未设置 `LOG_LEVEL` 时默认使用 `INFO`。
+5. 安装 `deploy/` 内全部 service/timer 单元及 logrotate 配置，按启用定时运行章节检查配置、建立 `logs` 链接并执行 `daemon-reload`。加载配置执行 `plan`，确认后手动启动同步服务，检查结果与应用日志，成功再启用同步定时器和系统 `logrotate.timer`。0.5.0 新增 cfhub 数据校验、双主机同步和 `cf_dns_logging.py` 的相关能力，必须与所有现有模块一同安装，不能只替换 `cf_isp_dns.py`；已有 `.env` 未设置 `LOG_LEVEL` 时默认使用 `INFO`。
 6. 需要 Telegram 通知时，按通知章节补全新增的 `TG_*` 配置、验证测试消息并启用通知定时器；保留旧 `alerts.json` 可继续去重和重试，升级本身不需要清空事故状态。
 
 ### 迁移到另一台服务器
@@ -630,17 +640,17 @@ python3 tools/build_release.py --output-dir /tmp/cf-isp-dns-releases
 
 ### 从 Release 附件安装
 
-下载相同版本的 `.tar.gz` 和 `.SHA256SUMS` 到同一目录，以 `0.4.0` 为例：
+下载相同版本的 `.tar.gz` 和 `.SHA256SUMS` 到同一目录，以 `0.5.0` 为例：
 
 ```sh
-test -f cf-isp-dns-v0.4.0.tar.gz
-sha256sum --ignore-missing -c cf-isp-dns-v0.4.0.SHA256SUMS
+test -f cf-isp-dns-v0.5.0.tar.gz
+sha256sum --ignore-missing -c cf-isp-dns-v0.5.0.SHA256SUMS
 ```
 
 校验文件同时列出 ZIP 和 tar.gz；`--ignore-missing` 用于跳过没有下载的那个包。必须看到自己要使用的 `.tar.gz: OK` 才继续。首次安装且目标目录不存在时：
 
 ```sh
-test ! -e /opt/cf-isp-dns && tar -xzf cf-isp-dns-v0.4.0.tar.gz -C /opt
+test ! -e /opt/cf-isp-dns && tar -xzf cf-isp-dns-v0.5.0.tar.gz -C /opt
 ```
 
 然后按安装章节创建虚拟环境和配置文件。普通 Git clone、GitHub 的「Download ZIP」及自动生成的「Source code」归档没有这个额外的 `RELEASE.json`，不要把它们与项目发布工具生成的附件混淆。
